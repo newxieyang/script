@@ -1,0 +1,465 @@
+#!/usr/bin/env bash
+# =============================================================================
+# build_loongarch_d.sh —— 龙芯 LoongArch64 / 麒麟 Qt 构建 + 产物回传
+#
+# 源码真源（宿主 Windows 路径）：
+#   SDK = D:/git/oxi/oxiscansdk/oxiscansdk
+#   Qt  = D:/git/oxi/oxiscansdk/oxiscansdk_qt
+#   3rd = D:/git/3rd
+# 容器内映射到 /work/dsrc/{oxiscansdk,oxiscansdk_qt,3rd}。
+#
+# 优化点（相对旧版 .workbuddy/tools/loongarch/build_loongarch_d.sh）：
+#   1. 不依赖当前工作目录：模板从脚本自身所在目录查找
+#   2. 自动探测 docker CLI、启动容器、注册 loong64 binfmt、必要时创建容器
+#   3. 默认增量构建；--clean 才全量清空。模板/moc/rcc 内容不变时不改时间戳
+#   4. 构建完自动回传 4 个产物到仓库 + 发布包（--no-deploy 可关闭）
+#   5. 内部构建脚本走 stdin 传入容器，不再在仓库里生成 _build_inner.sh
+#
+# 用法（Windows Git Bash）：
+#   ./build_loongarch_d.sh                  # 同步源码 → 增量构建 → 回传产物
+#   ./build_loongarch_d.sh --clean          # 全量重建（约 11 分钟）
+#   ./build_loongarch_d.sh --deploy-only    # 只回传容器内已有产物，不重新构建
+#   ./build_loongarch_d.sh --check          # 只做环境预检
+#   ./build_loongarch_d.sh --help
+#
+# 可用环境变量（覆盖默认值）：
+#   DOCKER, CONTAINER, IMAGE, SRC_ROOT, JOBS, BUILD_TYPE,
+#   HOST_SDK, HOST_QT, HOST_3RD, PKG_DIR, LOG_FILE
+# =============================================================================
+set -Eeuo pipefail
+
+log()  { printf '\n\033[1;32m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*"; }
+warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'USAGE'
+Usage: build_loongarch_d.sh [options]
+
+Options:
+  --clean          全量重建（默认增量，保留构建缓存）
+  --no-sync        跳过同步宿主源码到容器
+  --sync-only      只同步源码到容器，不构建不回传
+  --no-deploy      构建后不回传产物
+  --deploy-only    只回传容器内现有产物（不构建）
+  --check          只做环境预检
+  -j, --jobs N     并行编译数（默认 1，QEMU 下建议 1）
+  --build-type T   Release|Debug（默认 Release）
+  --container N    容器名（默认 kylin-build）
+  --src-root P     容器源码根（默认 /work/dsrc）
+  --pkg-dir P      发布包根目录
+  -h, --help       显示帮助
+
+环境变量：DOCKER, CONTAINER, IMAGE, SRC_ROOT, JOBS, BUILD_TYPE,
+          HOST_SDK, HOST_QT, HOST_3RD, PKG_DIR, LOG_FILE
+USAGE
+    exit 0
+}
+
+# ------------------------------- 默认配置 -----------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TEMPLATE="$SCRIPT_DIR/CMakeLists.qt.loong.template"
+
+CONTAINER="${CONTAINER:-kylin-build}"
+IMAGE="${IMAGE:-kylin-dev:v1}"
+SRC_ROOT="${SRC_ROOT:-/work/dsrc}"
+JOBS="${JOBS:-1}"
+BUILD_TYPE="${BUILD_TYPE:-Release}"
+ARCH_TAG="loongarch64"
+QT_PREFIX="/usr/lib64/cmake/Qt5"
+
+HOST_SDK="${HOST_SDK:-D:/git/oxi/oxiscansdk/oxiscansdk}"
+HOST_QT="${HOST_QT:-D:/git/oxi/oxiscansdk/oxiscansdk_qt}"
+HOST_3RD="${HOST_3RD:-D:/git/3rd}"
+PKG_DIR="${PKG_DIR:-D:/GSerSDKLib/scanSDK/OXi_FP_SDK_v2.0.1.9}"
+LOG_FILE="${LOG_FILE:-$SCRIPT_DIR/build_loongarch_d.log}"
+
+CLEAN=0
+DO_SYNC=1
+DO_DEPLOY=1
+DEPLOY_ONLY=0
+SYNC_ONLY=0
+CHECK_ONLY=0
+
+# ------------------------------- 参数解析 -----------------------------------
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --clean)       CLEAN=1; shift ;;
+        --no-sync)     DO_SYNC=0; shift ;;
+        --sync-only)   SYNC_ONLY=1; shift ;;
+        --no-deploy)   DO_DEPLOY=0; shift ;;
+        --deploy-only) DEPLOY_ONLY=1; DO_SYNC=0; shift ;;
+        --check)       CHECK_ONLY=1; shift ;;
+        -j|--jobs)     JOBS="${2:?--jobs 需要一个数值}"; shift 2 ;;
+        --build-type)  BUILD_TYPE="${2:?--build-type 需要一个值}"; shift 2 ;;
+        --container)   CONTAINER="${2:?--container 需要一个值}"; shift 2 ;;
+        --src-root)    SRC_ROOT="${2:?--src-root 需要一个值}"; shift 2 ;;
+        --pkg-dir)     PKG_DIR="${2:?--pkg-dir 需要一个值}"; shift 2 ;;
+        -h|--help)     usage ;;
+        *) die "未知参数：$1（用 --help 查看用法）" ;;
+    esac
+done
+
+# Git Bash 下把 MSYS 路径转成 docker.exe 能认的 Windows 路径
+to_win() {
+    if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi
+}
+
+# ------------------------------ Docker 探测 ---------------------------------
+find_docker() {
+    if [ -n "${DOCKER:-}" ] && [ -x "$DOCKER" ]; then return; fi
+    if command -v docker >/dev/null 2>&1; then
+        DOCKER="$(command -v docker)"
+        return
+    fi
+    local up
+    up="$(printf '%s' "${USERPROFILE:-}" | sed 's#\\#/#g; s#^\([A-Za-z]\):#/\1#')"
+    local candidates=(
+        "${up}/AppData/Local/Programs/DockerDesktop/resources/bin/docker.exe"
+        "/c/Users/${USERNAME:-yang.xie}/AppData/Local/Programs/DockerDesktop/resources/bin/docker.exe"
+    )
+    for c in "${candidates[@]}"; do
+        if [ -x "$c" ]; then DOCKER="$c"; return; fi
+    done
+    die "找不到 docker CLI，可用 DOCKER=/path/to/docker 指定"
+}
+
+dx() { MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$DOCKER" exec "$CONTAINER" bash -c "$1"; }
+
+container_up()     { "$DOCKER" ps --format '{{.Names}}'     | grep -qx "$CONTAINER"; }
+container_exists() { "$DOCKER" ps -a --format '{{.Names}}' | grep -qx "$CONTAINER"; }
+
+register_binfmt() {
+    log "注册 QEMU loong64 binfmt"
+    if MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+       "$DOCKER" run --rm --privileged tonistiigi/binfmt:latest --install linux/loong64 \
+       >/dev/null 2>&1; then
+        log "binfmt 注册完成"
+    else
+        warn "binfmt 注册失败（权限受限？若容器此前可运行可忽略）"
+    fi
+}
+
+ensure_container() {
+    if container_up; then
+        log "容器 $CONTAINER 已在运行"
+        return
+    fi
+    if container_exists; then
+        log "启动已存在的容器 $CONTAINER"
+        "$DOCKER" start "$CONTAINER" >/dev/null 2>&1 || true
+        if container_up; then return; fi
+        # Docker Desktop 重启后 loong64 binfmt 注册会丢失：
+        # 表现为 start 成功但容器立刻退出，日志是 exec /usr/bin/sleep: exec format error
+        warn "容器启动后立即退出，通常是 loong64 binfmt 丢失 → 重新注册并重试"
+        register_binfmt
+        "$DOCKER" start "$CONTAINER" >/dev/null 2>&1 || die "容器 $CONTAINER 无法启动"
+        container_up || die "容器 $CONTAINER 启动后仍不在运行列表"
+        return
+    fi
+    log "容器不存在，创建 $CONTAINER（镜像 $IMAGE）"
+    "$DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 || "$DOCKER" pull "$IMAGE"
+    register_binfmt
+    "$DOCKER" run -d --name "$CONTAINER" --platform "linux/$ARCH_TAG" \
+        "$IMAGE" sleep infinity >/dev/null || die "创建容器失败"
+    container_up || die "容器 $CONTAINER 未进入运行状态"
+}
+
+# ------------------------------- 环境预检 -----------------------------------
+precheck() {
+    find_docker
+    log "docker: $DOCKER"
+    # 注意：本机 docker info 偶发挂起，version/ps 正常，用 version 探测 daemon 即可
+    "$DOCKER" version --format 'server={{.Server.Version}}' 2>&1 || die "Docker daemon 不可用"
+
+    [ -f "$TEMPLATE" ] || die "缺少 Qt CMakeLists 龙芯模板：$TEMPLATE"
+    for d in "$HOST_SDK" "$HOST_QT" "$HOST_3RD"; do
+        [ -d "$d" ] || die "缺少宿主目录：$d"
+    done
+    for sub in libusb-1.0.27 libuvc0.7 lzma; do
+        [ -d "$HOST_3RD/$sub" ] || die "缺少 3rd 子目录：$HOST_3RD/$sub"
+    done
+    for so in \
+        "$HOST_3RD/libusb-1.0.27/lib/Linux/$ARCH_TAG/libusb1.0.so" \
+        "$HOST_3RD/libuvc0.7/lib/Linux/$ARCH_TAG/libuvc0.7.so"; do
+        [ -f "$so" ] || die "缺少预编译库：$so"
+    done
+
+    log "预检通过"
+    if container_up; then
+        log "容器 $CONTAINER 运行中"
+    elif container_exists; then
+        warn "容器 $CONTAINER 已停止（运行时会自动启动并按需注册 binfmt）"
+    else
+        warn "容器 $CONTAINER 不存在（运行时会自动创建）"
+    fi
+    log "脚本目录：$SCRIPT_DIR"
+    log "模板文件：$TEMPLATE"
+    log "发布包根目录：$PKG_DIR"
+}
+
+# ----------------------------- 同步源码到容器 --------------------------------
+sync_sources() {
+    log "同步宿主源码到容器 $SRC_ROOT"
+    dx "mkdir -p $SRC_ROOT"
+    for pair in "oxiscansdk|$HOST_SDK" "oxiscansdk_qt|$HOST_QT"; do
+        name="${pair%%|*}"
+        host_dir="${pair#*|}"
+        dx "rm -rf $SRC_ROOT/$name && mkdir -p $SRC_ROOT/$name"
+        # 3rd 里的符号链接会让 docker cp 报 tar 警告，但文件本身能复制成功
+        "$DOCKER" cp "$(to_win "$host_dir")/." "$CONTAINER:$SRC_ROOT/$name" 2>/dev/null || true
+    done
+    # 3rd 只拷贝构建需要的子目录（含龙芯预编译库）
+    for sub in libusb-1.0.27 libuvc0.7 lzma; do
+        dx "rm -rf $SRC_ROOT/3rd/$sub && mkdir -p $SRC_ROOT/3rd/$sub"
+        "$DOCKER" cp "$(to_win "$HOST_3RD/$sub")/." "$CONTAINER:$SRC_ROOT/3rd/$sub" 2>/dev/null || true
+    done
+    dx "ls $SRC_ROOT/oxiscansdk/CMakeLists.txt $SRC_ROOT/oxiscansdk_qt/CMakeLists.txt >/dev/null" \
+        || die "源码同步失败"
+    "$DOCKER" cp "$(to_win "$TEMPLATE")" "$CONTAINER:$SRC_ROOT/CMakeLists.qt.loong.template" \
+        || die "模板拷贝失败"
+}
+
+# ---------------------------- 回传产物到宿主 ---------------------------------
+deploy_artifacts() {
+    # 直接从容器分发到各目标目录，不落地临时目录（避免安全策略拦截 rm -rf）
+    local exe_dirs=(
+        "$HOST_QT/loongarch64_build"
+        "$PKG_DIR/simpleLinux/loongarch64_build"
+    )
+    local so_dirs=(
+        "$HOST_QT/loongarch64_build"
+        "$HOST_QT/shared/Linux/loongarch64"
+        "$PKG_DIR/simpleLinux/loongarch64_build"
+        "$PKG_DIR/simpleLinux/shared/Linux/loongarch64"
+    )
+    local src_exe="$SRC_ROOT/build-loongarch64/qt/GSerQT_loongarch64"
+    local src_demo="$SRC_ROOT/build-loongarch64/qt/GSerDemo_loongarch64"
+    local src_so="$SRC_ROOT/oxiscansdk_qt/shared/Linux/loongarch64"
+
+    log "从容器分发产物到宿主目录"
+    local d f
+    for d in "${exe_dirs[@]}"; do
+        mkdir -p "$d"
+        "$DOCKER" cp "$CONTAINER:$src_exe" "$(to_win "$d")/GSerQT_loongarch64" >/dev/null \
+            || die "回传失败：$src_exe → $d"
+    done
+    # 仓库里历史保留的 GSerDemo 别名也一并更新
+    mkdir -p "$HOST_QT/loongarch64_build"
+    "$DOCKER" cp "$CONTAINER:$src_demo" "$(to_win "$HOST_QT/loongarch64_build")/GSerDemo_loongarch64" >/dev/null \
+        || die "回传失败：$src_demo"
+
+    for d in "${so_dirs[@]}"; do
+        mkdir -p "$d"
+        for f in libFAP.so libusb1.0.so libuvc0.7.so; do
+            "$DOCKER" cp "$CONTAINER:$src_so/$f" "$(to_win "$d")/$f" >/dev/null \
+                || die "回传失败：$src_so/$f → $d"
+        done
+    done
+
+    log "回传完成，md5（仓库 loongarch64_build）："
+    (cd "$HOST_QT/loongarch64_build" && md5sum GSerQT_loongarch64 libFAP.so libusb1.0.so libuvc0.7.so)
+}
+
+# ------------------------------- 主流程 -------------------------------------
+precheck
+if [ "$CHECK_ONLY" -eq 1 ]; then
+    log "预检完成（--check：不启动容器、不构建、不回传）"
+    exit 0
+fi
+ensure_container
+
+if [ "$DEPLOY_ONLY" -eq 1 ]; then
+    deploy_artifacts
+    log "完成（仅回传）"
+    exit 0
+fi
+
+if [ "$DO_SYNC" -eq 1 ]; then
+    sync_sources
+else
+    log "跳过源码同步（--no-sync）"
+fi
+
+if [ "$SYNC_ONLY" -eq 1 ]; then
+    log "源码同步完成（--sync-only：不构建、不回传）"
+    exit 0
+fi
+
+log "执行容器内构建（日志：$LOG_FILE）"
+# 内部脚本通过 stdin 传入，不在宿主/仓库留下临时脚本
+MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+    "$DOCKER" exec -i \
+        -e "SRC_ROOT=$SRC_ROOT" \
+        -e "JOBS=$JOBS" \
+        -e "BUILD_TYPE=$BUILD_TYPE" \
+        -e "QT_PREFIX=$QT_PREFIX" \
+        -e "CLEAN=$CLEAN" \
+        -e "ARCH_TAG=$ARCH_TAG" \
+        "$CONTAINER" bash -s <<'INNER' 2>&1 | tee "$LOG_FILE"
+#!/usr/bin/env bash
+set -Eeuo pipefail
+log()  { printf '\n\033[1;32m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*"; }
+warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
+
+SRC_ROOT="${SRC_ROOT:-/work/dsrc}"
+ARCH_TAG="${ARCH_TAG:-loongarch64}"
+JOBS="${JOBS:-1}"
+BUILD_TYPE="${BUILD_TYPE:-Release}"
+QT_PREFIX="${QT_PREFIX:-/usr/lib64/cmake/Qt5}"
+CLEAN="${CLEAN:-0}"
+SDK_DIR="$SRC_ROOT/oxiscansdk"
+QT_PROJ="$SRC_ROOT/oxiscansdk_qt"
+THIRD="$SRC_ROOT/3rd"
+BUILD_ROOT="$SRC_ROOT/build-loongarch64"
+SDK_BUILD="$BUILD_ROOT/sdk"
+QT_BUILD="$BUILD_ROOT/qt"
+LIB_DEST="$QT_PROJ/shared/Linux/loongarch64"
+
+log "预检（$(uname -m)）"
+command -v cmake >/dev/null || die "缺少 cmake"
+command -v make  >/dev/null || die "缺少 make"
+for d in "$SDK_DIR" "$QT_PROJ" "$THIRD/lzma" "$THIRD/libusb-1.0.27" "$THIRD/libuvc0.7"; do
+    [ -d "$d" ] || die "缺少目录：$d"
+done
+USB_SO="$THIRD/libusb-1.0.27/lib/Linux/$ARCH_TAG/libusb1.0.so"
+UVC_SO="$THIRD/libuvc0.7/lib/Linux/$ARCH_TAG/libuvc0.7.so"
+[ -f "$USB_SO" ] || die "缺少预编译库：$USB_SO"
+[ -f "$UVC_SO" ] || die "缺少预编译库：$UVC_SO"
+readelf -h "$USB_SO" | grep -qi 'loongarch' || die "$USB_SO 不是 LoongArch ELF"
+readelf -h "$UVC_SO" | grep -qi 'loongarch' || die "$UVC_SO 不是 LoongArch ELF"
+log "预编译库已确认是 LoongArch ELF"
+
+# CMake 在 Linux 上会把 Arch 探测成 x64（即使注入 CMAKE_SYSTEM_PROCESSOR），
+# 所以把 loongarch64 库同时放到容器内 3rd 的 x64 目录（只改容器副本，不动 D 盘）。
+cp -f "$USB_SO" "$THIRD/libusb-1.0.27/lib/Linux/x64/libusb1.0.so"
+cp -f "$UVC_SO" "$THIRD/libuvc0.7/lib/Linux/x64/libuvc0.7.so"
+
+# SDK system.cmake 的 loongarch64 映射（幂等）
+if ! grep -q 'loongarch64' "$SDK_DIR/system.cmake"; then
+    grep -q 'set(Arch "aarch64")' "$SDK_DIR/system.cmake" \
+        || die "system.cmake 结构已变，找不到 aarch64 分支"
+    log "补回 system.cmake 的 loongarch64 映射"
+    sed -i '/set(Arch "aarch64")/a\
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(loongarch64|loongarch)$")\
+        set(Arch "loongarch64")' "$SDK_DIR/system.cmake"
+fi
+grep -q 'loongarch64' "$SDK_DIR/system.cmake" || die "system.cmake 补丁失败"
+
+# 只在内容不同时覆盖：保持时间戳稳定，避免增量构建被无谓触发。
+# 注意：麒麟精简镜像里没有 cmp / chmod --reference，改用 md5sum 比较内容。
+same_content() {
+    [ -f "$2" ] || return 1
+    [ "$(md5sum "$1" | awk '{print $1}')" = "$(md5sum "$2" | awk '{print $1}')" ]
+}
+install_if_changed() {
+    local src="$1" dst="$2" tmp
+    if same_content "$src" "$dst"; then return; fi
+    tmp="$(mktemp "${dst}.XXXXXX")"
+    cp -f "$src" "$tmp"
+    chmod 644 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$dst"
+}
+mkdir -p "$QT_PROJ/generated"
+log "对齐 Qt CMakeLists 模板 / 生成 moc、rcc"
+install_if_changed "$SRC_ROOT/CMakeLists.qt.loong.template" "$QT_PROJ/CMakeLists.txt"
+
+for cls in MainWindow DevicePanel DeviceImageWidget DeviceWatcher TitleBar; do
+    [ -f "$QT_PROJ/include/$cls.h" ] || die "缺少头文件 include/$cls.h"
+    tmp_moc="$(mktemp "$QT_PROJ/generated/moc_${cls}.XXXXXX")"
+    /usr/lib64/qt5/bin/moc.real -I"$QT_PROJ/include" "$QT_PROJ/include/$cls.h" -o "$tmp_moc"
+    install_if_changed "$tmp_moc" "$QT_PROJ/generated/moc_$cls.cpp"
+    rm -f "$tmp_moc"
+done
+
+# 内置字体约 20MB，rcc 生成的 qrc_app.cpp 会膨胀到 100MB/130 万行，
+# QEMU 模拟编译必然 OOM/超时。字体总量 > 4MB 时剔除字体条目、保留小资源
+# （gser.ico、check@2x/@3x.png）；字体在 Theme 里有系统字体兜底。
+QRC_IN="$QT_PROJ/res/app.qrc"
+QRC_FONT_BYTES="$(find "$QT_PROJ/res/fonts" -type f \( -name '*.ttf' -o -name '*.otf' \) -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {print s+0}')"
+if [ "$QRC_FONT_BYTES" -gt 4194304 ]; then
+    log "内置字体 $((QRC_FONT_BYTES / 1048576)) MB 过大，生成剔除字体的精简 qrc（走系统字体兜底）"
+    # 精简 qrc 必须仍放在 res/ 下（qrc 内路径相对自身所在目录）
+    tmp_qrc="$(mktemp "$QT_PROJ/res/app_lite.XXXXXX.qrc")"
+    grep -v 'fonts/' "$QRC_IN" > "$tmp_qrc"
+    install_if_changed "$tmp_qrc" "$QT_PROJ/res/app_lite.qrc"
+    rm -f "$tmp_qrc"
+    QRC_IN="$QT_PROJ/res/app_lite.qrc"
+else
+    log "内置字体 $((QRC_FONT_BYTES / 1024)) KB，在阈值内，完整打包进 qrc"
+fi
+tmp_rcc="$(mktemp "$QT_PROJ/generated/qrc_app.XXXXXX.cpp")"
+/usr/lib64/qt5/bin/rcc.real "$QRC_IN" -o "$tmp_rcc"
+install_if_changed "$tmp_rcc" "$QT_PROJ/generated/qrc_app.cpp"
+rm -f "$tmp_rcc"
+ls -l "$QT_PROJ/generated/qrc_app.cpp"
+
+if [ "$CLEAN" = "1" ]; then
+    log "--clean：清空构建目录 $BUILD_ROOT"
+    rm -rf "$BUILD_ROOT"
+fi
+mkdir -p "$BUILD_ROOT" "$LIB_DEST"
+
+log "1/3 编译 SDK: libFAP.so"
+cmake -S "$SDK_DIR" -B "$SDK_BUILD" -G "Unix Makefiles" \
+    -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+    -DCMAKE_SYSTEM_PROCESSOR="$ARCH_TAG" \
+    -DTHIRD_PARTY_DIR="$THIRD" \
+    -DEXPORT=ON -DUSE_LZMA=ON -DBUILD_STATIC_LIBS=OFF
+cmake --build "$SDK_BUILD" -- -j"$JOBS"
+FAP_SO="$SDK_BUILD/libFAP.so"
+[ -f "$FAP_SO" ] || die "未生成 $FAP_SO"
+
+log "2/3 输出运行库到 $LIB_DEST"
+install_if_changed "$FAP_SO" "$LIB_DEST/libFAP.so"
+install_if_changed "$USB_SO" "$LIB_DEST/libusb1.0.so"
+install_if_changed "$UVC_SO" "$LIB_DEST/libuvc0.7.so"
+for h in OXiScan_def.h OXiScan_err.h; do
+    [ -f "$SDK_DIR/base/include/$h" ] && install_if_changed "$SDK_DIR/base/include/$h" "$QT_PROJ/include/$h"
+done
+[ -f "$SDK_DIR/base/export/OXiScan_Api.h" ] \
+    && install_if_changed "$SDK_DIR/base/export/OXiScan_Api.h" "$QT_PROJ/include/OXiScan_Api.h"
+ls -l "$LIB_DEST"
+
+log "3/3 编译 Qt demo: oxiscansdk_qt"
+cmake -S "$QT_PROJ" -B "$QT_BUILD" -G "Unix Makefiles" \
+    -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+    -DCMAKE_SYSTEM_PROCESSOR="$ARCH_TAG" \
+    -DCMAKE_PREFIX_PATH="$QT_PREFIX" \
+    -DQT_DIR="$QT_PREFIX" -DQt5_DIR="$QT_PREFIX"
+cmake --build "$QT_BUILD" -- -j"$JOBS"
+
+EXE=""
+for n in GSerQT_${ARCH_TAG} GSerDemo_${ARCH_TAG} GSerQT GSerDemo; do
+    [ -f "$QT_BUILD/$n" ] && { EXE="$QT_BUILD/$n"; break; }
+done
+[ -n "$EXE" ] || EXE="$(find "$QT_BUILD" -maxdepth 1 -type f -perm -u+x -name 'GSer*' | head -n1)"
+[ -n "$EXE" ] || die "未找到 Qt 可执行文件，检查 $QT_BUILD"
+install_if_changed "$EXE" "$QT_BUILD/GSerDemo_$ARCH_TAG"
+
+log "校验产物"
+readelf -h "$QT_BUILD/GSerDemo_$ARCH_TAG" | grep -E 'Class|Machine'
+readelf -h "$LIB_DEST/libFAP.so" | grep -E 'Class|Machine'
+echo "--- ldd (FAP/usb/uvc) ---"
+ldd "$QT_BUILD/GSerDemo_$ARCH_TAG" 2>/dev/null | grep -E 'libFAP|libusb|libuvc|not found' || true
+echo "--- md5 ---"
+md5sum "$QT_BUILD/GSerQT_$ARCH_TAG" "$LIB_DEST/libFAP.so" || true
+
+cat <<EOF
+
+==================== 容器内构建完成 ====================
+Qt exe   : $QT_BUILD/GSerDemo_$ARCH_TAG
+SDK 库   : $LIB_DEST/libFAP.so
+预编译库 : $LIB_DEST/libusb1.0.so / libuvc0.7.so
+=======================================================
+EOF
+INNER
+
+if [ "$DO_DEPLOY" -eq 1 ]; then
+    deploy_artifacts
+else
+    log "跳过产物回传（--no-deploy）"
+fi
+
+log "全部完成"
