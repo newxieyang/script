@@ -30,7 +30,28 @@ set -Eeuo pipefail
 
 log()  { printf '\n\033[1;32m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*"; }
 warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2; }
-die()  { printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
+# Windows 弹窗提示：WScript.Shell.Popup 第二个参数是超时秒数（到时自动关闭，
+# 不会让自动化流程永久卡住）；非 Windows 环境静默跳过。
+popup() {
+    local ps_exe ps_msg ps_cmd
+    if command -v powershell.exe >/dev/null 2>&1; then
+        ps_exe="powershell.exe"
+    elif command -v pwsh.exe >/dev/null 2>&1; then
+        ps_exe="pwsh.exe"
+    else
+        return 0
+    fi
+    # PowerShell 单引号字符串里用两个单引号表示一个单引号
+    ps_msg="$(printf '%s' "$1" | sed "s/'/''/g")"
+    ps_cmd="\$w = New-Object -ComObject WScript.Shell; \$w.Popup('$ps_msg', 20, '龙芯构建环境检查', 48) | Out-Null"
+    "$ps_exe" -NoProfile -NonInteractive -Command "$ps_cmd" >/dev/null 2>&1 || true
+}
+
+die()  {
+    printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2
+    popup "环境检查失败：$*"
+    exit 1
+}
 
 usage() {
     cat <<'USAGE'
@@ -42,7 +63,7 @@ Options:
   --sync-only      只同步源码到容器，不构建不回传
   --no-deploy      构建后不回传产物
   --deploy-only    只回传容器内现有产物（不构建）
-  --check          只做环境预检
+  --check          只做环境预检（含容器/编译工具），不构建不回传
   -j, --jobs N     并行编译数（默认 1，QEMU 下建议 1）
   --build-type T   Release|Debug（默认 Release）
   --container N    容器名（默认 kylin-build）
@@ -170,12 +191,15 @@ precheck() {
     find_docker
     log "docker: $DOCKER"
     # 注意：本机 docker info 偶发挂起，version/ps 正常，用 version 探测 daemon 即可
-    "$DOCKER" version --format 'server={{.Server.Version}}' 2>&1 || die "Docker daemon 不可用"
+    "$DOCKER" version --format 'server={{.Server.Version}}' 2>&1 \
+        || die "Docker daemon 不可用，请先启动 Docker Desktop（CLI：$DOCKER）"
 
     [ -f "$TEMPLATE" ] || die "缺少 Qt CMakeLists 龙芯模板：$TEMPLATE"
     for d in "$HOST_SDK" "$HOST_QT" "$HOST_3RD"; do
         [ -d "$d" ] || die "缺少宿主目录：$d"
     done
+    [ -d "$HOST_SDK/base/src" ] || die "SDK 源码目录不存在：$HOST_SDK/base/src"
+    [ -d "$HOST_QT/src" ] || die "Qt demo 源码目录不存在：$HOST_QT/src"
     for sub in libusb-1.0.27 libuvc0.7 lzma; do
         [ -d "$HOST_3RD/$sub" ] || die "缺少 3rd 子目录：$HOST_3RD/$sub"
     done
@@ -196,6 +220,19 @@ precheck() {
     log "脚本目录：$SCRIPT_DIR"
     log "模板文件：$TEMPLATE"
     log "发布包根目录：$PKG_DIR"
+}
+
+# 容器内编译工具验证（龙芯构建用的是容器里的工具链，不是宿主的 MSVC/Qt）
+precheck_container_tools() {
+    log "检查容器内编译工具链"
+    local t
+    for t in cmake make c++ /usr/lib64/qt5/bin/moc.real /usr/lib64/qt5/bin/rcc.real; do
+        dx "command -v $t >/dev/null 2>&1" \
+            || die "容器内缺少编译工具：$t（请检查镜像 $IMAGE 是否完整）"
+    done
+    dx "uname -m | grep -qi loong" \
+        || die "容器架构不是 LoongArch64，当前：$(dx 'uname -m')"
+    log "容器内编译工具链齐备"
 }
 
 # ----------------------------- 同步源码到容器 --------------------------------
@@ -263,11 +300,13 @@ deploy_artifacts() {
 
 # ------------------------------- 主流程 -------------------------------------
 precheck
+ensure_container
+precheck_container_tools
+
 if [ "$CHECK_ONLY" -eq 1 ]; then
-    log "预检完成（--check：不启动容器、不构建、不回传）"
+    log "预检完成（--check：环境齐备，不构建、不回传）"
     exit 0
 fi
-ensure_container
 
 if [ "$DEPLOY_ONLY" -eq 1 ]; then
     deploy_artifacts
