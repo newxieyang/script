@@ -1,0 +1,5 @@
+# shell 脚本必须保持 LF，否则 Windows 检出后 shebang 带 \r 导致 bad interpreter
+*.sh text eol=lf
+
+# 龙芯构建模板在 Linux 容器内使用，同样锁定 LF
+*.template text eol=lf
