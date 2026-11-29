@@ -1199,22 +1199,22 @@ impl Inner {
         enabled: bool,
         has_runner: bool,
     ) {
-        if icon_button(ui, Icon::Play, "执行", true, enabled, 168.0).clicked() {
+        if icon_button(ui, Icon::Play, "执行", true, enabled, 148.0).clicked() {
             self.run_build(ctx);
         }
 
-        if icon_button(ui, Icon::Doc, "生成文档", false, enabled, 116.0).clicked() {
+        if icon_button(ui, Icon::Doc, "生成文档", false, enabled, 104.0).clicked() {
             self.run_doc(ctx);
         }
 
-        if icon_button(ui, Icon::Cube, "龙芯构建", false, enabled, 108.0)
+        if icon_button(ui, Icon::Cube, "龙芯构建", false, enabled, 100.0)
             .on_hover_text("Docker 环境校验 → 源码同步 → LoongArch64 构建 → 产物回传\n内层构建脚本已编译进 exe，不需要磁盘上的 .sh 文件")
             .clicked()
         {
             self.run_loongarch(ctx);
         }
 
-        if icon_button(ui, Icon::Stop, "停止", false, has_runner, 92.0)
+        if icon_button(ui, Icon::Stop, "停止", false, has_runner, 86.0)
             .on_hover_text("只结束本程序启动的 powershell / python 进程；\n其派生的子进程（cmake、wsl 等）不保证一并终止。\n若进程已退出但状态没复位，点这里可手动复位。")
             .clicked()
         {
@@ -1242,14 +1242,14 @@ impl Inner {
     ///
     /// 与第一行主动作共用同一个左边界（自然按添加顺序从左往右排）。
     fn secondary_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if icon_button(ui, Icon::Save, "保存配置", false, self.dirty(), 108.0)
+        if icon_button(ui, Icon::Save, "保存配置", false, self.dirty(), 96.0)
             .on_hover_text("把当前所有项目的勾选写回 config/sdk_config.json")
             .clicked()
         {
             self.save_config();
         }
 
-        if icon_button(ui, Icon::Reload, "重新载入配置", false, true, 132.0)
+        if icon_button(ui, Icon::Reload, "重新载入配置", false, true, 112.0)
             .on_hover_text("丢弃界面上的改动，重新读 config/sdk_config.json")
             .clicked()
         {
@@ -1264,21 +1264,21 @@ impl Inner {
             }
         }
 
-        if icon_button(ui, Icon::Wifi, "WiFi", false, true, 82.0)
+        if icon_button(ui, Icon::Wifi, "WiFi", false, true, 72.0)
             .on_hover_text("Rust 原生：读取设备 IP 并让 adb 切换到无线调试（TCP 5555）")
             .clicked()
         {
             self.run_wifi(ctx);
         }
 
-        if icon_button(ui, Icon::Target, "龙芯检查", false, true, 100.0)
+        if icon_button(ui, Icon::Target, "龙芯检查", false, true, 90.0)
             .on_hover_text("只校验龙芯构建环境（Docker / 容器 / 编译工具 / 源码 / 预编译库），不构建不回传")
             .clicked()
         {
             self.start_loongarch_task(true);
         }
 
-        if icon_button(ui, Icon::Shield, "自检", false, true, 82.0)
+        if icon_button(ui, Icon::Shield, "自检", false, true, 78.0)
             .on_hover_text("检查仓库定位 / 配置文件 / 临时配置覆盖机制（同一套逻辑也是 --selftest）")
             .clicked()
         {
