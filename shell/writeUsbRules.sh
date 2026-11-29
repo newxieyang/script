@@ -1,6 +1,6 @@
 #!/bin/bash
 
-RULE_FILE="/etc/udev/rules.d/99-oxiscan.rules"
+RULE_FILE="/etc/udev/rules.d/99-usb-whitelist.rules"
 
 echo "Install OXiScan USB udev rules..."
 

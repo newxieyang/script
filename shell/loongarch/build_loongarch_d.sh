@@ -6,7 +6,9 @@
 #   SDK = D:/git/oxi/oxiscansdk/oxiscansdk
 #   Qt  = D:/git/oxi/oxiscansdk/oxiscansdk_qt
 #   3rd = D:/git/3rd
-# 容器内映射到 /work/dsrc/{oxiscansdk,oxiscansdk_qt,3rd}。
+# 容器以只读 bind mount 访问宿主源码 /work/host/{oxiscansdk,oxiscansdk_qt,3rd}，
+# 再在容器内本地拷贝成工作副本 /work/dsrc/...（约 3 秒）——避免跨虚拟机的
+# docker cp（约 1.5 分钟），同时保证补丁/中间产物不会写回宿主源码。
 #
 # 优化点（相对旧版 .workbuddy/tools/loongarch/build_loongarch_d.sh）：
 #   1. 不依赖当前工作目录：模板从脚本自身所在目录查找
@@ -14,6 +16,7 @@
 #   3. 默认增量构建；--clean 才全量清空。模板/moc/rcc 内容不变时不改时间戳
 #   4. 构建完自动回传 4 个产物到仓库 + 发布包（--no-deploy 可关闭）
 #   5. 内部构建脚本走 stdin 传入容器，不再在仓库里生成 _build_inner.sh
+#   6. 源码改只读挂载 + 容器内本地拷贝工作副本，替代 docker cp 跨虚拟机同步
 #
 # 用法（Windows Git Bash）：
 #   ./build_loongarch_d.sh                  # 同步源码 → 增量构建 → 回传产物
@@ -82,12 +85,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEMPLATE="$SCRIPT_DIR/CMakeLists.qt.loong.template"
 
 CONTAINER="${CONTAINER:-kylin-build}"
-IMAGE="${IMAGE:-kylin-dev:v1}"
+# v2 在 v1 基础上固化了 Qt 5.11.1 工具链（moc.real/rcc.real 等），
+# 重建容器也不会丢（旧容器是手工装的，删掉即失）
+IMAGE="${IMAGE:-kylin-dev:v2}"
 SRC_ROOT="${SRC_ROOT:-/work/dsrc}"
 JOBS="${JOBS:-1}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 ARCH_TAG="loongarch64"
 QT_PREFIX="/usr/lib64/cmake/Qt5"
+MOUNT_ROOT="${MOUNT_ROOT:-/work/host}"   # 宿主源码在容器内的只读挂载点
 
 HOST_SDK="${HOST_SDK:-D:/git/oxi/oxiscansdk/oxiscansdk}"
 HOST_QT="${HOST_QT:-D:/git/oxi/oxiscansdk/oxiscansdk_qt}"
@@ -178,10 +184,17 @@ ensure_container() {
         container_up || die "容器 $CONTAINER 启动后仍不在运行列表"
         return
     fi
-    log "容器不存在，创建 $CONTAINER（镜像 $IMAGE）"
-    "$DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 || "$DOCKER" pull "$IMAGE"
+    log "容器不存在，创建 $CONTAINER（镜像 $IMAGE，只读挂载宿主源码）"
+    # 镜像不存在时直接提示，不自动 pull（当前环境缺 docker-credential-desktop，
+    # pull 会报凭证错误，掩盖真正原因）
+    "$DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 \
+        || die "镜像 $IMAGE 不存在，请先手动执行：docker pull $IMAGE"
     register_binfmt
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
     "$DOCKER" run -d --name "$CONTAINER" --platform "linux/$ARCH_TAG" \
+        -v "$(to_win "$HOST_SDK"):$MOUNT_ROOT/oxiscansdk:ro" \
+        -v "$(to_win "$HOST_QT"):$MOUNT_ROOT/oxiscansdk_qt:ro" \
+        -v "$(to_win "$HOST_3RD"):$MOUNT_ROOT/3rd:ro" \
         "$IMAGE" sleep infinity >/dev/null || die "创建容器失败"
     container_up || die "容器 $CONTAINER 未进入运行状态"
 }
@@ -235,23 +248,35 @@ precheck_container_tools() {
     log "容器内编译工具链齐备"
 }
 
+# 校验只读挂载；旧容器没有挂载时重建（会丢容器内构建缓存，只发生一次）
+check_mounts() {
+    local probe="$MOUNT_ROOT/oxiscansdk/CMakeLists.txt $MOUNT_ROOT/oxiscansdk_qt/CMakeLists.txt $MOUNT_ROOT/3rd/lzma"
+    if dx "ls -d $probe >/dev/null 2>&1"; then
+        log "宿主源码只读挂载就绪：$MOUNT_ROOT"
+        return
+    fi
+    warn "容器 $CONTAINER 缺少源码挂载（旧容器）→ 重建以启用挂载"
+    warn "注意：会丢弃容器内构建缓存，下次构建需全量编译（约 11 分钟）"
+    "$DOCKER" rm -f "$CONTAINER" >/dev/null 2>&1 || die "无法删除旧容器 $CONTAINER"
+    ensure_container
+    dx "ls -d $probe >/dev/null 2>&1" \
+        || die "源码挂载未就绪，请检查 Docker Desktop 的 D 盘文件共享设置"
+    log "宿主源码只读挂载就绪：$MOUNT_ROOT"
+}
+
 # ----------------------------- 同步源码到容器 --------------------------------
 sync_sources() {
-    log "同步宿主源码到容器 $SRC_ROOT"
+    log "从只读挂载点同步源码到容器工作副本 $SRC_ROOT（容器内本地拷贝）"
     dx "mkdir -p $SRC_ROOT"
-    for pair in "oxiscansdk|$HOST_SDK" "oxiscansdk_qt|$HOST_QT"; do
-        name="${pair%%|*}"
-        host_dir="${pair#*|}"
-        dx "rm -rf $SRC_ROOT/$name && mkdir -p $SRC_ROOT/$name"
-        # 3rd 里的符号链接会让 docker cp 报 tar 警告，但文件本身能复制成功
-        "$DOCKER" cp "$(to_win "$host_dir")/." "$CONTAINER:$SRC_ROOT/$name" 2>/dev/null || true
+    # 用 tar 排除 .git 和 Windows 构建目录（Qt 工程这两项约占 800MB），只传构建真正需要的文件
+    for name in oxiscansdk oxiscansdk_qt; do
+        dx "rm -rf $SRC_ROOT/$name && mkdir -p $SRC_ROOT/$name && tar -C $MOUNT_ROOT/$name --exclude='./.git' --exclude='./cmake-build-*' -cf - . | tar -C $SRC_ROOT/$name -xf -"
     done
     # 3rd 只拷贝构建需要的子目录（含龙芯预编译库）
     for sub in libusb-1.0.27 libuvc0.7 lzma; do
-        dx "rm -rf $SRC_ROOT/3rd/$sub && mkdir -p $SRC_ROOT/3rd/$sub"
-        "$DOCKER" cp "$(to_win "$HOST_3RD/$sub")/." "$CONTAINER:$SRC_ROOT/3rd/$sub" 2>/dev/null || true
+        dx "rm -rf $SRC_ROOT/3rd/$sub && mkdir -p $SRC_ROOT/3rd/$sub && cp -a $MOUNT_ROOT/3rd/$sub/. $SRC_ROOT/3rd/$sub/"
     done
-    dx "ls $SRC_ROOT/oxiscansdk/CMakeLists.txt $SRC_ROOT/oxiscansdk_qt/CMakeLists.txt >/dev/null" \
+    dx "ls $SRC_ROOT/oxiscansdk/CMakeLists.txt $SRC_ROOT/oxiscansdk_qt/CMakeLists.txt >/dev/null 2>&1" \
         || die "源码同步失败"
     "$DOCKER" cp "$(to_win "$TEMPLATE")" "$CONTAINER:$SRC_ROOT/CMakeLists.qt.loong.template" \
         || die "模板拷贝失败"
@@ -301,6 +326,7 @@ deploy_artifacts() {
 # ------------------------------- 主流程 -------------------------------------
 precheck
 ensure_container
+check_mounts
 precheck_container_tools
 
 if [ "$CHECK_ONLY" -eq 1 ]; then

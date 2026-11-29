@@ -1,8 +1,15 @@
 //! 桌面界面：项目下拉框 + 9 个勾选项 + 两个动作按钮 + 底部输出面板。
 
 use crate::config::{ConfigStore, FLAG_HINTS, FLAG_KEYS, Flags};
+use crate::embedded;
+use crate::loongarch::{LoongBuilder, LoongOptions};
+use crate::native_runner::NativeTask;
 use crate::repo::Layout;
 use crate::runner::{Line, Runner, SpawnSpec, Stream};
+use crate::wifi;
+
+use std::collections::HashMap;
+use std::path::Path;
 
 // egui 用 eframe 的重导出，避免自己再加一条 egui 依赖导致版本对不上
 use eframe::egui::{self, Color32, RichText};
@@ -34,11 +41,277 @@ const FLAG_LABELS: [&str; 9] = [
 
 /// 「复制进包」卡片里的开关下标
 const COPY_IDX: [usize; 3] = [0, 1, 2];
-/// 「编译目标」卡片里的开关下标（显示顺序）
-const BUILD_IDX: [usize; 4] = [6, 7, 5, 4];
+/// 「编译目标」卡片按设计稿排成两列：左 3 项、右 2 项（含自动打包）
+const BUILD_LEFT: [usize; 3] = [6, 7, 5];
+const BUILD_RIGHT: [usize; 2] = [4, 8];
+
+// ---------------- 设计稿配色 ----------------
+const C_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1d);
+const C_CARD: Color32 = Color32::from_rgb(0x17, 0x20, 0x2c);
+const C_CARD_HOVER: Color32 = Color32::from_rgb(0x20, 0x2d, 0x3c);
+const C_BORDER: Color32 = Color32::from_rgb(0x2c, 0x3b, 0x4e);
+const C_TEXT: Color32 = Color32::from_rgb(0xe6, 0xed, 0xf5);
+const C_MUTED: Color32 = Color32::from_rgb(0x8a, 0x98, 0xab);
+const C_BLUE: Color32 = Color32::from_rgb(0x2f, 0x7f, 0xf5);
+const C_BLUE_DARK: Color32 = Color32::from_rgb(0x1d, 0x6d, 0xe0);
+const C_GREEN: Color32 = Color32::from_rgb(0x3f, 0xc1, 0x72);
+const C_YELLOW: Color32 = Color32::from_rgb(0xe3, 0xb3, 0x41);
+const C_RED: Color32 = Color32::from_rgb(0xf0, 0x6a, 0x63);
+const C_TRACK_OFF: Color32 = Color32::from_rgb(0x39, 0x47, 0x59);
+
+/// 圆角、带描边的深色卡片（设计稿里所有分区都用这一套）
+fn card_frame() -> egui::Frame {
+    egui::Frame::default()
+        .fill(C_CARD)
+        .stroke(egui::Stroke::new(1.0, C_BORDER))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Doc,
+    Folder,
+    Cube,
+    Gear,
+    Target,
+    Play,
+    Stop,
+    Save,
+    Reload,
+    Wifi,
+    Shield,
+    Copy,
+    Trash,
+    Chevron,
+    Layers,
+}
+
+fn outline(p: &egui::Painter, r: egui::Rect, s: egui::Stroke) {
+    p.line_segment([egui::pos2(r.left(), r.top()), egui::pos2(r.right(), r.top())], s);
+    p.line_segment([egui::pos2(r.right(), r.top()), egui::pos2(r.right(), r.bottom())], s);
+    p.line_segment([egui::pos2(r.right(), r.bottom()), egui::pos2(r.left(), r.bottom())], s);
+    p.line_segment([egui::pos2(r.left(), r.bottom()), egui::pos2(r.left(), r.top())], s);
+}
+
+/// 在 16×16 区域里画线性图标。只用 Painter 基础形状，不依赖字体里的符号字形。
+fn draw_icon(p: &egui::Painter, r: egui::Rect, kind: Icon, color: Color32) {
+    let s = egui::Stroke::new(1.3, color);
+    let a = r.shrink(2.0);
+    let l = a.left();
+    let t = a.top();
+    let rr = a.right();
+    let b = a.bottom();
+    let cx = a.center().x;
+    let cy = a.center().y;
+    let line = |p1: egui::Pos2, p2: egui::Pos2| {
+        p.line_segment([p1, p2], s);
+    };
+    match kind {
+        Icon::Doc => {
+            outline(
+                p,
+                egui::Rect::from_min_size(egui::pos2(l, t), egui::vec2(a.width() - 3.0, a.height())),
+                s,
+            );
+            line(egui::pos2(rr - 3.0, t), egui::pos2(rr, t + 3.0));
+            line(egui::pos2(l + 2.0, cy), egui::pos2(rr - 4.0, cy));
+            line(egui::pos2(l + 2.0, cy + 3.0), egui::pos2(rr - 4.0, cy + 3.0));
+        }
+        Icon::Folder => {
+            outline(
+                p,
+                egui::Rect::from_min_size(egui::pos2(l, t + 2.0), egui::vec2(a.width(), a.height() - 2.0)),
+                s,
+            );
+            line(egui::pos2(l, t + 2.0), egui::pos2(l + 5.0, t));
+            line(egui::pos2(l + 5.0, t), egui::pos2(l + 7.0, t + 2.0));
+        }
+        Icon::Cube => {
+            line(egui::pos2(cx, t), egui::pos2(rr, t + 3.0));
+            line(egui::pos2(rr, t + 3.0), egui::pos2(rr, b - 3.0));
+            line(egui::pos2(rr, b - 3.0), egui::pos2(cx, b));
+            line(egui::pos2(cx, b), egui::pos2(l, b - 3.0));
+            line(egui::pos2(l, b - 3.0), egui::pos2(l, t + 3.0));
+            line(egui::pos2(l, t + 3.0), egui::pos2(cx, t));
+            line(egui::pos2(cx, t), egui::pos2(cx, b));
+            line(egui::pos2(l, t + 3.0), egui::pos2(cx, cy));
+            line(egui::pos2(cx, cy), egui::pos2(rr, t + 3.0));
+        }
+        Icon::Gear => {
+            p.circle_stroke(a.center(), 3.0, s);
+            for (dx, dy) in [(0.0, -5.0), (0.0, 5.0), (-5.0, 0.0), (5.0, 0.0)] {
+                line(
+                    egui::pos2(cx + dx * 0.7, cy + dy * 0.7),
+                    egui::pos2(cx + dx, cy + dy),
+                );
+            }
+        }
+        Icon::Target => {
+            p.circle_stroke(a.center(), 5.0, s);
+            p.circle_stroke(a.center(), 2.0, s);
+            p.circle_filled(a.center(), 1.0, color);
+        }
+        Icon::Play => {
+            p.add(egui::Shape::convex_polygon(
+                vec![egui::pos2(l + 1.0, t), egui::pos2(l + 1.0, b), egui::pos2(rr - 1.0, cy)],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        Icon::Stop => {
+            p.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(l + 2.0, t + 2.0), egui::vec2(a.width() - 4.0, a.height() - 4.0)),
+                1.0,
+                color,
+            );
+        }
+        Icon::Save => {
+            outline(p, a, s);
+            line(egui::pos2(l + 2.0, t + 4.0), egui::pos2(rr - 2.0, t + 4.0));
+            line(egui::pos2(l + 4.0, b - 2.0), egui::pos2(rr - 4.0, b - 2.0));
+        }
+        Icon::Reload => {
+            p.circle_stroke(a.center(), 5.0, s);
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(rr - 1.0, t + 1.0),
+                    egui::pos2(rr - 5.0, t),
+                    egui::pos2(rr - 3.0, t + 4.0),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        Icon::Wifi => {
+            line(egui::pos2(l + 1.0, t + 3.0), egui::pos2(rr - 1.0, t + 3.0));
+            line(egui::pos2(l + 3.0, cy + 1.0), egui::pos2(rr - 3.0, cy + 1.0));
+            line(egui::pos2(l + 5.0, b - 2.0), egui::pos2(rr - 5.0, b - 2.0));
+            p.circle_filled(egui::pos2(cx, b), 1.0, color);
+        }
+        Icon::Shield => {
+            line(egui::pos2(cx, t), egui::pos2(rr, t + 2.0));
+            line(egui::pos2(rr, t + 2.0), egui::pos2(rr - 1.0, cy + 2.0));
+            line(egui::pos2(rr - 1.0, cy + 2.0), egui::pos2(cx, b));
+            line(egui::pos2(cx, b), egui::pos2(l + 1.0, cy + 2.0));
+            line(egui::pos2(l + 1.0, cy + 2.0), egui::pos2(l, t + 2.0));
+            line(egui::pos2(l, t + 2.0), egui::pos2(cx, t));
+            line(egui::pos2(l + 3.0, cy), egui::pos2(cx - 1.0, cy + 3.0));
+            line(egui::pos2(cx - 1.0, cy + 3.0), egui::pos2(rr - 3.0, cy - 2.0));
+        }
+        Icon::Copy => {
+            outline(
+                p,
+                egui::Rect::from_min_size(egui::pos2(l, t), egui::vec2(a.width() - 3.0, a.height() - 3.0)),
+                s,
+            );
+            line(egui::pos2(rr - 3.0, t + 3.0), egui::pos2(rr, t + 3.0));
+            line(egui::pos2(rr, t + 3.0), egui::pos2(rr, b));
+            line(egui::pos2(rr, b), egui::pos2(l + 3.0, b));
+        }
+        Icon::Trash => {
+            line(egui::pos2(l + 2.0, t + 3.0), egui::pos2(rr - 2.0, t + 3.0));
+            line(egui::pos2(l + 4.0, t + 3.0), egui::pos2(l + 5.0, b));
+            line(egui::pos2(l + 5.0, b), egui::pos2(rr - 5.0, b));
+            line(egui::pos2(rr - 5.0, b), egui::pos2(rr - 4.0, t + 3.0));
+            line(egui::pos2(cx - 2.0, t), egui::pos2(cx + 2.0, t));
+        }
+        Icon::Chevron => {
+            line(egui::pos2(l + 2.0, cy - 1.0), egui::pos2(cx, cy + 2.0));
+            line(egui::pos2(cx, cy + 2.0), egui::pos2(rr - 2.0, cy - 1.0));
+        }
+        Icon::Layers => {
+            for dy in [-3.0, 0.0, 3.0] {
+                line(egui::pos2(l, cy + dy), egui::pos2(cx, cy + dy - 2.0));
+                line(egui::pos2(cx, cy + dy - 2.0), egui::pos2(rr, cy + dy));
+                line(egui::pos2(rr, cy + dy), egui::pos2(cx, cy + dy + 2.0));
+                line(egui::pos2(cx, cy + dy + 2.0), egui::pos2(l, cy + dy));
+            }
+        }
+    }
+}
+
+fn icon(ui: &mut egui::Ui, kind: Icon, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        draw_icon(ui.painter(), rect, kind, color);
+    }
+}
+
+/// 卡片标题：线性图标 + 文字
+fn card_title(ui: &mut egui::Ui, kind: Icon, text: &str) {
+    ui.horizontal(|ui| {
+        icon(ui, kind, C_MUTED);
+        ui.label(RichText::new(text).size(14.0).color(C_TEXT).strong());
+    });
+    ui.add_space(8.0);
+}
+
+/// iOS 风格开关（egui 没有内置 toggle，自绘：圆角轨道 + 圆形滑块）
+fn toggle(ui: &mut egui::Ui, enabled: bool, value: &mut bool) -> egui::Response {
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(34.0, 18.0), egui::Sense::click());
+    if enabled && response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let track = if *value { C_BLUE } else { C_TRACK_OFF };
+        let knob = if enabled {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0x9a, 0xa5, 0xb4)
+        };
+        ui.painter().rect_filled(rect, rect.height() / 2.0, track);
+        let r = rect.height() / 2.0 - 2.5;
+        let cx = if *value {
+            rect.right() - r - 2.5
+        } else {
+            rect.left() + r + 2.5
+        };
+        ui.painter().circle_filled(egui::pos2(cx, rect.center().y), r, knob);
+    }
+    response
+}
+
+/// 带前置图标的按钮：图标画在按钮矩形左侧，文字仍交给 egui::Button（hover/禁用行为正常）
+fn icon_button(
+    ui: &mut egui::Ui,
+    kind: Icon,
+    text: &str,
+    accent: bool,
+    enabled: bool,
+    min_w: f32,
+) -> egui::Response {
+    let label = RichText::new(format!("     {text}"))
+        .size(14.0)
+        .color(if accent { Color32::WHITE } else { C_TEXT });
+    let mut btn = egui::Button::new(label)
+        .corner_radius(6.0)
+        .min_size(egui::vec2(min_w, 36.0));
+    btn = if accent {
+        btn.fill(C_BLUE_DARK)
+    } else {
+        btn.fill(C_CARD).stroke(egui::Stroke::new(1.0, C_BORDER))
+    };
+    let resp = ui.add_enabled(enabled, btn);
+    if ui.is_rect_visible(resp.rect) {
+        let r = egui::Rect::from_min_size(
+            egui::pos2(resp.rect.left() + 9.0, resp.rect.center().y - 6.0),
+            egui::vec2(12.0, 12.0),
+        );
+        let color = if accent { Color32::WHITE } else { C_MUTED };
+        draw_icon(ui.painter(), r, kind, color);
+    }
+    resp
+}
 
 pub struct App {
     inner: Result<Inner, String>,
+    /// 启动后是否已经按窗口外框尺寸精修过一次居中（只做一次，之后不干涉用户拖动窗口）
+    centered_once: bool,
+    /// 是否已经把 Windows 原生标题栏切成深色（失败则下一帧重试）
+    dark_titlebar_once: bool,
 }
 
 impl App {
@@ -47,6 +320,8 @@ impl App {
         tune_style(&cc.egui_ctx);
         App {
             inner: Inner::try_new(),
+            centered_once: false,
+            dark_titlebar_once: false,
         }
     }
 
@@ -119,6 +394,32 @@ fn selftest_lines() -> (Vec<String>, bool) {
     } else {
         r.fail(format!("WiFi 脚本不存在：{}", wifi.display()));
     }
+    // 嵌入脚本：验证编译期内容能真实释放、目录结构完整、关键脚本非空。
+    // 这是「脚本编进 exe」的关键证据 —— 即使磁盘上的 ps/py 目录被删，执行仍可用。
+    match embedded::stage(Some(layout.root())) {
+        Ok(dir) => {
+            let checks = [
+                ("ps/buildOXiAll.ps1", embedded::build_script(&dir)),
+                ("py/genSDKAPI.py", embedded::api_script(&dir)),
+                ("config/paths.json", dir.join("config").join("paths.json")),
+            ];
+            let mut all_ok = true;
+            for (label, path) in checks {
+                let ok = path.is_file() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
+                if ok {
+                    r.ok(format!("嵌入脚本    : {label}"));
+                } else {
+                    r.fail(format!("嵌入脚本释放失败：{label}（{}）", path.display()));
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                r.ok(format!("嵌入脚本根目录: {}", dir.display()));
+            }
+        }
+        Err(e) => r.fail(format!("嵌入脚本释放失败：{e}")),
+    }
+
     r.ok(format!("python      : {}", layout.python()));
 
     let python_exists =
@@ -250,8 +551,89 @@ fn selftest_lines() -> (Vec<String>, bool) {
     (r.lines, r.pass)
 }
 
+/// 把 Windows 原生标题栏切成深色，并尽量对齐界面配色。
+///
+/// 系统默认是浅色主题时，标题栏会是一条灰白横条，和深色界面明显不搭。
+/// 这里用 DWM 属性覆盖（保留原生拖动 / 最小化 / 最大化 / 关闭按钮，无需自绘标题栏）：
+/// 20/19 = DWMWA_USE_IMMERSIVE_DARK_MODE（20 为现行值，19 兼容早期 Win10），
+/// 35/36/34 = 标题栏底色 / 标题文字色 / 边框色（Win11 起支持，老系统返回错误码忽略）。
+#[cfg(target_os = "windows")]
+fn enable_dark_titlebar(frame: &eframe::Frame) -> bool {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    let Ok(handle) = frame.window_handle() else {
+        return false; // 窗口还没建好，下一帧再试
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
+    // DWM 的 COLORREF 是 0x00BBGGRR
+    let colorref = |c: Color32| -> u32 {
+        let [r, g, b, _] = c.to_array();
+        r as u32 | ((g as u32) << 8) | ((b as u32) << 16)
+    };
+    let mut ok = false;
+    unsafe {
+        let on: i32 = 1;
+        for attr in [20u32, 19u32] {
+            ok |= DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                (&on as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            ) == 0;
+        }
+        for (attr, value) in [
+            (35u32, colorref(C_BG)),
+            (36u32, colorref(C_TEXT)),
+            (34u32, colorref(C_BORDER)),
+        ] {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                (&value as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+    ok
+}
+
+#[cfg(not(target_os = "windows"))]
+fn enable_dark_titlebar(_frame: &eframe::Frame) -> bool {
+    true
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: *mut std::ffi::c_void,
+        dw_attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // 原生标题栏改深色：只在首帧成功设置一次，之后系统主题变化不反复干预。
+        if !self.dark_titlebar_once {
+            self.dark_titlebar_once = enable_dark_titlebar(frame);
+        }
+
+        // `NativeOptions.centered` 只按「内容区」尺寸算位置，没把标题栏/边框算进去，
+        // 垂直方向会偏下。这里用 egui 提供的 outer_rect（含窗口装饰）+ monitor_size
+        // 重新把整个大窗口摆到屏幕正中，水平和垂直都精确居中。
+        // 头几帧 outer_rect / monitor_size 可能还没填好，会自动重试；成功后只做一次，
+        // 之后用户拖动、最大化窗口都不会被拉回来。
+        if !self.centered_once {
+            if let Some(cmd) = egui::ViewportCommand::center_on_screen(ctx) {
+                ctx.send_viewport_cmd(cmd);
+                self.centered_once = true;
+            }
+        }
+
         match &mut self.inner {
             Ok(inner) => inner.ui(ctx),
             Err(msg) => {
@@ -277,15 +659,35 @@ struct Inner {
     saved: Vec<Flags>,
     log: Vec<Line>,
     runner: Option<Runner>,
+    /// Rust 原生任务（WiFi / 龙芯构建），与子进程 runner 互斥
+    native: Option<NativeTask>,
     status: String,
-    /// 上一帧中部内容（卡片 + 按钮）的屏幕底边，用于把日志面板顶到按钮下方固定间距处
-    mid_bottom: f32,
-    /// 上一帧日志面板顶边（屏幕坐标），与 `mid_bottom` 之差即实际间距，供布局自检/测试断言
-    log_top: f32,
+    /// 上一帧左侧日志栏的矩形，供布局自检/测试断言「左右分栏、没有上下堆叠」
+    log_rect: egui::Rect,
+    /// 上一帧右侧控制区的矩形
+    ctrl_rect: egui::Rect,
+    /// 上一帧两张卡片的矩形，供布局自检/测试断言「上下堆叠、左边界对齐」
+    copy_rect: egui::Rect,
+    build_rect: egui::Rect,
+    /// 上一帧「项目下拉」行与「路径信息」块的矩形，供测试断言下拉在路径信息上方
+    project_rect: egui::Rect,
+    path_rect: egui::Rect,
 }
 
-/// 按钮区与日志面板之间留出的间距，与按钮上方「卡片 → 按钮」的间距一致
-const LOG_GAP: f32 = 20.0;
+/// 日志栏默认宽度：在 1040 基础上再收缩 1/4 → 780。
+/// 这是主常量：以后只需改这里，窗口宽会跟着变，右侧控制区恒为 `CTRL_DEFAULT_WIDTH`。
+const LOG_DEFAULT_WIDTH: f32 = 780.0;
+/// 右侧控制区默认宽度。原 740 用户嫌太宽，收缩约 1/3 → 500，此后保持不变；
+/// 同时作为拖动下限，保证卡片和两排按钮不被挤变形。
+const CTRL_DEFAULT_WIDTH: f32 = 500.0;
+/// 默认窗口宽 = 日志 + 控制区（780 + 500 = 1280）：`main.rs` 与这里共用，避免改了一边忘了另一边。
+/// 日志收缩时窗口跟着收窄，多出来的宽度不会回流到右侧（否则右侧又会变宽）。
+pub(crate) const DEFAULT_WINDOW_WIDTH: f32 = LOG_DEFAULT_WIDTH + CTRL_DEFAULT_WIDTH;
+/// 日志栏可拖拽调宽的范围；右侧控制区至少留这么宽。
+const LOG_MIN_WIDTH: f32 = 380.0;
+const MIN_CTRL_WIDTH: f32 = CTRL_DEFAULT_WIDTH;
+/// 两排按钮之间的行距
+const BTN_ROW_GAP: f32 = 8.0;
 
 impl Inner {
     fn try_new() -> Result<Self, String> {
@@ -294,19 +696,21 @@ impl Inner {
         let working = store.all_flags();
         let saved = working.clone();
 
-        // 初始日志：就绪状态 + 使用提示
+        // 初始日志：按设计稿给几行「初始化完成」样式的引导信息，数据全部来自真实配置
         let first = store.keys()[0].clone();
         let checked = (0..FLAG_KEYS.len()).filter(|&i| working[0].get(i)).count();
+        let version = read_version(&store.field_of(&first, "sdk_dir"))
+            .unwrap_or_else(|| "-".to_string());
         let log = vec![
-            Line {
-                stream: Stream::Out,
-                text: format!("[就绪] 项目 {first} · 勾选 {checked} 项 · 等待执行"),
-            },
-            Line {
-                stream: Stream::Out,
-                text: "提示: 勾选后点「执行」生效；「保存配置」写入 config/sdk_config.json"
-                    .to_string(),
-            },
+            Line::new(Stream::Out, "构建工具初始化完成"),
+            Line::new(Stream::Out, format!("项目: {first}")),
+            Line::new(Stream::Out, format!("SDK 版本: {version}")),
+            Line::new(Stream::Out, format!("项目路径已设置（已勾选 {checked} 项）")),
+            Line::new(Stream::Out, "配置加载完成，准备构建"),
+            Line::new(
+                Stream::Out,
+                "提示: 勾选后点「执行」生效；「保存配置」写入 config/sdk_config.json",
+            ),
         ];
 
         Ok(Inner {
@@ -317,9 +721,14 @@ impl Inner {
             saved,
             log,
             runner: None,
+            native: None,
             status: "就绪".to_string(),
-            mid_bottom: 0.0,
-            log_top: 0.0,
+            log_rect: egui::Rect::ZERO,
+            ctrl_rect: egui::Rect::ZERO,
+            copy_rect: egui::Rect::ZERO,
+            build_rect: egui::Rect::ZERO,
+            project_rect: egui::Rect::ZERO,
+            path_rect: egui::Rect::ZERO,
         })
     }
 
@@ -336,42 +745,95 @@ impl Inner {
     }
 
     fn push(&mut self, stream: Stream, text: impl Into<String>) {
-        self.log.push(Line {
-            stream,
-            text: text.into(),
-        });
+        self.log.push(Line::new(stream, text));
     }
 
-    /// 每帧把子进程新产生的输出搬进面板；结束后收尾。
+    /// 每帧把子进程/原生任务新产生的输出搬进面板；结束后收尾。
     fn drain_runner(&mut self) {
-        let Some(runner) = self.runner.as_mut() else {
-            return;
-        };
-
-        let mut finished: Option<String> = None;
-        for line in runner.poll() {
-            if line.text.starts_with("[进程结束]") || line.text.starts_with("[已停止]") {
-                finished = Some(line.text.trim_matches(['[', ']']).to_string());
+        // 子进程任务
+        let mut runner_done = false;
+        if let Some(runner) = self.runner.as_mut() {
+            let mut finished: Option<String> = None;
+            for line in runner.poll() {
+                if let Some(rest) = line.text.strip_prefix("[进程结束]") {
+                    finished = Some(format!("已完成{rest}"));
+                } else if line.text.starts_with("[已停止]") {
+                    finished = Some("已停止".to_string());
+                }
+                self.log.push(line);
             }
-            self.log.push(line);
+            if let Some(t) = finished {
+                self.status = t;
+            } else if runner.process_exited() && self.status.starts_with("正在") {
+                // 进程已退出、还处在 500ms 排空宽限期内：状态先落地，别再显示「运行中…」
+                self.status = "已完成（收尾中）".to_string();
+            }
+            runner_done = !runner.is_running();
         }
-        if let Some(t) = finished {
-            self.status = t;
-        }
-
-        // poll() 只在输出读完且进程已退出时把 exit_code 置上，这里可以安全放手
-        if !runner.is_running() {
+        if runner_done {
             self.runner = None;
         }
+
+        // 原生任务
+        let mut native_done = false;
+        if let Some(native) = self.native.as_mut() {
+            let mut finished: Option<String> = None;
+            for line in native.poll() {
+                if line.text.starts_with("[原生任务完成]") {
+                    finished = Some("已完成".to_string());
+                } else if line.text.starts_with("[原生任务失败]") {
+                    finished = Some("失败".to_string());
+                }
+                self.log.push(line);
+            }
+            if let Some(t) = finished {
+                self.status = t;
+            }
+            native_done = !native.is_running();
+        }
+        if native_done {
+            self.native = None;
+        }
+    }
+
+    /// 启动 Rust 原生任务（与子进程 runner 互斥）。
+    fn start_native<F>(&mut self, label: &str, f: F)
+    where
+        F: FnOnce(crate::native_runner::TaskCtx) -> crate::native_runner::TaskResult + Send + 'static,
+    {
+        if self.runner.is_some() || self.native.is_some() {
+            self.push(Stream::Err, "[忽略] 已有任务在运行，请先等它结束或点「停止」。");
+            return;
+        }
+        self.native = Some(NativeTask::spawn(f));
+        self.status = label.to_string();
     }
 
     fn start(&mut self, ctx: &egui::Context, spec: SpawnSpec, busy_label: &str) {
-        if self.runner.is_some() {
+        // 旧任务若只是「进程已退出、还在等残余输出」，不该挡住新任务
+        if self.native.is_some() {
             self.push(
                 Stream::Err,
-                "[忽略] 已有任务在运行，请先等它结束或点「停止」。",
+                "[忽略] 已有原生任务在运行，请先等它结束或点「停止」。",
             );
             return;
+        }
+        let stale = self
+            .runner
+            .as_ref()
+            .is_some_and(|r| r.process_exited());
+        if self.runner.is_some() {
+            if stale {
+                self.runner = None;
+                self.status = "已完成".to_string();
+                self.push(Stream::Out, "[提示] 上一任务已结束，不再等待其残余输出。");
+            } else {
+                self.push(
+                    Stream::Err,
+                    "[忽略] 已有任务在运行，请先等它结束或点「停止」。",
+                );
+                return;
+            }
         }
         let repaint = {
             let ctx = ctx.clone();
@@ -401,7 +863,17 @@ impl Inner {
         }
         self.push(Stream::Out, format!("[临时配置] {}", tmp.display()));
 
-        let script = self.layout.build_script();
+        // 脚本在编译期编进 exe，运行时释放到临时目录（不再依赖磁盘上的 ps/ 脚本）
+        let embedded_root = match embedded::stage(Some(self.layout.root())) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push(Stream::Err, e);
+                self.status = "释放脚本失败".to_string();
+                return;
+            }
+        };
+        let script = embedded::build_script(&embedded_root);
+        self.push(Stream::Out, format!("[嵌入脚本] {}", script.display()));
         let args = vec![
             "-NoProfile".to_string(),
             "-ExecutionPolicy".to_string(),
@@ -430,7 +902,15 @@ impl Inner {
     /// 入口二：生成文档 = py/genSDKAPI.py <key>
     fn run_doc(&mut self, ctx: &egui::Context) {
         let key = self.current_key();
-        let script = self.layout.api_script();
+        let embedded_root = match embedded::stage(Some(self.layout.root())) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push(Stream::Err, e);
+                self.status = "释放脚本失败".to_string();
+                return;
+            }
+        };
+        let script = embedded::api_script(&embedded_root);
         let args = vec![script.display().to_string(), key.clone()];
         let banner = format!("{} {}", self.layout.python(), args.join(" "));
         self.start(
@@ -438,8 +918,8 @@ impl Inner {
             SpawnSpec {
                 program: self.layout.python(),
                 args,
-                // genSDKAPI.py 靠 `utils.fileUtils` 导入，cwd 放在 py/ 下最稳
-                cwd: Some(self.layout.py_dir()),
+                // genSDKAPI.py 靠 `utils.fileUtils` 导入，cwd 放在释放后的 py/ 下
+                cwd: Some(embedded::py_dir(&embedded_root)),
                 envs: vec![
                     ("PYTHONUTF8".to_string(), "1".to_string()),
                     ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
@@ -450,22 +930,58 @@ impl Inner {
         );
     }
 
-    /// 入口三：WiFi = bat/wifi.bat（取设备 IP、adb 切 TCP 无线调试）
+    /// 入口三：WiFi —— Rust 原生实现（替代 bat/wifi.bat）
     fn run_wifi(&mut self, ctx: &egui::Context) {
-        let script = self.layout.wifi_script();
-        let args = vec!["/C".to_string(), script.display().to_string()];
-        let banner = format!("cmd /C {}", script.display());
-        self.start(
-            ctx,
-            SpawnSpec {
-                program: "cmd".to_string(),
-                args,
-                cwd: Some(self.layout.root().to_path_buf()),
-                envs: Vec::new(),
-                banner,
-            },
-            "正在连接设备 WiFi ...",
-        );
+        let _ = ctx;
+        self.start_native("正在连接设备 WiFi ...", |task_ctx| {
+            let emit = |stream: Stream, text: &str| {
+                if stream == Stream::Err {
+                    task_ctx.error(text);
+                } else {
+                    task_ctx.log(text);
+                }
+            };
+            match wifi::connect_wifi(&emit) {
+                Ok(()) => Ok("WiFi 已连接，可拔掉 USB 线".to_string()),
+                Err(e) => Err(e),
+            }
+        });
+    }
+
+    /// 龙芯任务的公共启动逻辑：check_only=true 时只做环境预检。
+    fn start_loongarch_task(&mut self, check_only: bool) {
+        let opts = LoongOptions::default();
+        let label = if check_only {
+            "正在检查龙芯构建环境 ..."
+        } else {
+            "正在构建龙芯版 ..."
+        };
+        self.start_native(label, move |task_ctx| {
+            let emit_ctx = task_ctx.clone();
+            let cancel_ctx = task_ctx.clone();
+            let emit = std::sync::Arc::new(move |line: &str| emit_ctx.log(line));
+            let cancelled = std::sync::Arc::new(move || cancel_ctx.cancelled());
+            let builder = match LoongBuilder::new_with_cancel(opts, emit, cancelled) {
+                Ok(b) => b,
+                Err(e) => return Err(e),
+            };
+            let result = if check_only {
+                builder.check()
+            } else {
+                builder.run()
+            };
+            match result {
+                Ok(()) => Ok("龙芯任务完成".to_string()),
+                Err(e) if e == "已取消" => Ok("已取消".to_string()),
+                Err(e) => Err(e),
+            }
+        });
+    }
+
+    /// 入口四：龙芯 LoongArch64 构建（Rust 原生编排 + 内嵌 bash）
+    fn run_loongarch(&mut self, ctx: &egui::Context) {
+        let _ = ctx;
+        self.start_loongarch_task(false);
     }
 
     fn save_config(&mut self) {
@@ -485,284 +1001,546 @@ impl Inner {
     fn ui(&mut self, ctx: &egui::Context) {
         self.drain_runner();
 
-        let running = self.runner.is_some();
-        // 卡片只留内边距（无边框、无背景色），与主题无关
-        // 输出面板固定深色（与设计稿一致），日志配色也不随主题走
-        let log_bg = Color32::from_rgb(0x1b, 0x1f, 0x27);
+        // 运行期间定时唤醒界面：子进程退出后，孙进程可能仍握着 stdout/stderr，
+        // 读取线程等不到 EOF 就不会再 request_repaint —— 没有这个定时重绘，
+        // try_wait() 与宽限期收尾都没机会跑，「执行」会永久停在禁用态。
+        if self.runner.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
 
-        // ---------------- 顶部：标题 + 项目下拉 + 路径信息 ----------------
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("OXi SDK Build Tools").size(20.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.dirty() {
-                        ui.label(
-                            RichText::new("● 未保存")
-                                .size(12.0)
-                                .color(Color32::from_rgb(0xd8, 0x8a, 0x2a)),
-                        );
-                    }
-                    let keys = self.store.keys().to_vec();
-                    egui::ComboBox::from_id_salt("project")
-                        .selected_text(format!("项目: {}", self.current_key()))
-                        .width(190.0)
-                        .show_ui(ui, |ui| {
-                            for (i, k) in keys.iter().enumerate() {
-                                ui.selectable_value(&mut self.selected, i, k.as_str());
-                            }
-                        });
-                });
-            });
-            ui.separator();
-            ui.add_space(8.0);
-
-            let key = self.current_key();
-            egui::Frame::default()
-                .inner_margin(egui::Margin::symmetric(2, 2))
-                .show(ui, |ui| {
-                    let weak = ui.visuals().weak_text_color();
-                    ui.label(RichText::new("路径信息").size(12.5).color(weak));
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!("sdk_dir: {}", self.store.field_of(&key, "sdk_dir")))
-                            .monospace()
-                            .size(12.5),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "target: {}    prefix: {}    lib: {}",
-                            self.store.field_of(&key, "target_root"),
-                            self.store.field_of(&key, "prefix"),
-                            self.store.field_of(&key, "lib")
-                        ))
-                        .monospace()
-                        .size(12.5),
-                    );
-                });
-            ui.add_space(4.0);
-        });
-
-        // ---------------- 底部：输出日志（固定深色面板） ----------------
-        let mut clear_requested = false;
-        // 高度 = 窗口底边 − 上一帧内容（卡片+按钮）底边 − 固定间距，
-        // 这样日志顶部与按钮的间距在任意窗口尺寸下都等于按钮上方那段间距。
-        // 首帧还没测量值，先用 390 兜底，第二帧起即精确贴合。
-        let win_bottom = ctx.available_rect().bottom();
-        let log_h = if self.mid_bottom > 0.0 {
-            (win_bottom - self.mid_bottom - LOG_GAP).max(160.0)
+        // 只有进程还活着才禁用操作；进程已退出、仅剩排空残余输出时即可再点「执行」。
+        let running = self
+            .runner
+            .as_ref()
+            .is_some_and(|r| !r.process_exited());
+        // 收尾阶段「停止」仍可用，作为状态万一卡住时的手动复位入口。
+        let has_runner = self.runner.is_some() || self.native.is_some();
+        // 顶部条已整行移除；项目下拉在右侧、路径信息上方。窗口名由 main.rs 的 with_title 显示。
+        let status = if running {
+            "运行中…".to_string()
         } else {
-            390.0
+            self.status.clone()
         };
-        let log_panel = egui::TopBottomPanel::bottom("log")
-            .exact_height(log_h)
+        let n_log = self.log.len();
+
+        // ---------------- 左侧：输出日志卡片（可拖分隔线调宽） ----------------
+        let mut clear_requested = false;
+        let screen_w = ctx.screen_rect().width();
+        // 右侧至少留 MIN_CTRL_WIDTH，日志栏再宽也不能把控件挤没
+        let max_log_w = (screen_w - MIN_CTRL_WIDTH).max(LOG_MIN_WIDTH);
+        let log_panel = egui::SidePanel::left("log")
+            .resizable(true)
+            // 不画那条常驻的浅灰竖分隔线（与深色设计不搭）。
+            // 鼠标移到分界处或拖拽调宽时 egui 仍会用 hover/active 描边给出反馈，
+            // 所以拖拽调宽功能不变。
+            .show_separator_line(false)
+            .default_width(LOG_DEFAULT_WIDTH)
+            .width_range(LOG_MIN_WIDTH..=max_log_w)
             .frame(
                 egui::Frame::default()
-                    .fill(log_bg)
-                    .inner_margin(egui::Margin::symmetric(14, 12)),
+                    .fill(C_CARD)
+                    .stroke(egui::Stroke::new(1.0, C_BORDER))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 10,
+                        bottom: 8,
+                    })
+                    .outer_margin(egui::Margin {
+                        left: 12,
+                        right: 6,
+                        top: 12,
+                        bottom: 12,
+                    }),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("输出日志")
-                            .size(13.5)
-                            .color(Color32::from_rgb(0xc8, 0xd0, 0xdc)),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "· {} 行 · {}",
-                            self.log.len(),
-                            if running {
-                                "运行中…"
-                            } else {
-                                self.status.as_str()
-                            }
-                        ))
-                        .size(12.0)
-                        .color(Color32::from_rgb(0x77, 0x80, 0x90)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("清空").on_hover_text("快捷键 Ctrl+L").clicked() {
-                            clear_requested = true;
-                        }
-                    });
-                });
+                log_header(ui, &mut clear_requested);
+                ui.add_space(6.0);
+                // 头部下方分隔线用主题边框色自绘：egui 默认 separator 是浅灰，
+                // 在深色卡片里会显得像一条突兀的灰条。
+                let (line_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(line_rect.left(), line_rect.center().y),
+                        egui::pos2(line_rect.right(), line_rect.center().y),
+                    ],
+                    egui::Stroke::new(1.0, C_BORDER),
+                );
                 ui.add_space(4.0);
 
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show_rows(ui, 17.0, self.log.len(), |ui, rows| {
-                        for idx in rows {
-                            let line = &self.log[idx];
-                            let base = RichText::new(&line.text).monospace().size(13.0);
-                            let text = match line.stream {
-                                Stream::Err => base.color(Color32::from_rgb(0xff, 0x8a, 0x80)),
-                                Stream::Out if line.text.starts_with('>') => {
-                                    base.color(Color32::from_rgb(0x8f, 0xb8, 0xe8))
-                                }
-                                Stream::Out
-                                    if line.text.starts_with("[已保存]")
-                                        || line.text.starts_with("[已重载]")
-                                        || line.text.starts_with("[OK]") =>
-                                {
-                                    base.color(Color32::from_rgb(0x7e, 0xd8, 0x7e))
-                                }
-                                Stream::Out if line.text.starts_with('[') => {
-                                    base.color(Color32::from_rgb(0xa8, 0xb4, 0xc4))
-                                }
-                                Stream::Out => base.color(Color32::from_rgb(0xde, 0xe4, 0xee)),
-                            };
-                            ui.label(text);
-                        }
+                // 底部状态栏：● 状态（左）+ 「N 条日志」（右）
+                egui::TopBottomPanel::bottom("log_status")
+                    .frame(
+                        egui::Frame::default()
+                            .fill(C_CARD)
+                            .inner_margin(egui::Margin {
+                                left: 0,
+                                right: 0,
+                                top: 6,
+                                bottom: 2,
+                            }),
+                    )
+                    .show_inside(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (dot, _) = ui.allocate_exact_size(
+                                egui::vec2(8.0, 8.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                3.5,
+                                if running { C_YELLOW } else { C_GREEN },
+                            );
+                            ui.label(RichText::new(&status).size(12.5).color(C_MUTED));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{n_log} 条日志"))
+                                            .size(12.5)
+                                            .color(C_MUTED),
+                                    );
+                                },
+                            );
+                        });
                     });
+
+                // 正文显式左对齐；单行 truncate，超长行 hover 看全文
+                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    log_lines(ui, &self.log);
+                });
             });
-        // 日志面板顶边（屏幕坐标）：与 mid_bottom 之差应恒为 LOG_GAP
-        self.log_top = log_panel.response.rect.top();
+        self.log_rect = log_panel.response.rect;
 
         if clear_requested || ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::L)) {
             self.log.clear();
         }
 
-        // ---------------- 中部：两张卡片 + 动作按钮 ----------------
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let enabled = !running;
-            let mut flags = self.working[self.selected];
-
-            ui.columns(2, |cols| {
-                // 左卡：复制进包（含「其他」）
-                egui::Frame::default()
-                    .inner_margin(egui::Margin::symmetric(2, 2))
-                    .show(&mut cols[0], |ui| {
-                        let weak = ui.visuals().weak_text_color();
-                        ui.label(RichText::new("复制进包").size(13.5).color(weak));
-                        ui.add_space(6.0);
-                        for i in COPY_IDX {
-                            flag_row(ui, enabled, &mut flags, i);
+        // ---------------- 右侧：项目下拉 + 路径信息 + 三张卡片 + 动作按钮 ----------------
+        let ctrl = egui::CentralPanel::default()
+            .frame(
+                egui::Frame::default().fill(C_BG).inner_margin(egui::Margin {
+                    left: 6,
+                    right: 12,
+                    top: 12,
+                    bottom: 12,
+                }),
+            )
+            .show(ctx, |ui| {
+                // 全宽项目下拉卡片，固定在滚动区之外；「● 未保存」同行右侧
+                let project_card = card_frame().show(ui, |ui| {
+                    let dirty = self.dirty();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("项目:").size(14.0).color(C_MUTED));
+                        icon(ui, Icon::Layers, C_BLUE);
+                        let w = (ui.available_width()
+                            - if dirty { 78.0 } else { 12.0 })
+                            .max(120.0);
+                        let keys = self.store.keys().to_vec();
+                        let current = self.current_key();
+                        egui::ComboBox::from_id_salt("project")
+                            .selected_text(RichText::new(current).size(15.0).color(C_TEXT))
+                            .width(w)
+                            .show_ui(ui, |ui| {
+                                for (i, k) in keys.iter().enumerate() {
+                                    ui.selectable_value(&mut self.selected, i, k.as_str());
+                                }
+                            });
+                        if dirty {
+                            ui.label(RichText::new("● 未保存").size(11.5).color(C_YELLOW));
                         }
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("其他").size(13.5).color(weak));
-                        flag_row(ui, enabled, &mut flags, 3);
                     });
+                });
+                self.project_rect = project_card.response.rect;
+                ui.add_space(10.0);
 
-                // 右卡：编译目标
-                egui::Frame::default()
-                    .inner_margin(egui::Margin::symmetric(2, 2))
-                    .show(&mut cols[1], |ui| {
-                        ui.label(
-                            RichText::new("编译目标")
-                                .size(13.5)
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                        ui.add_space(6.0);
-                        for &i in &BUILD_IDX {
-                            flag_row(ui, enabled, &mut flags, i);
-                        }
-                         ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                        flag_row(ui, enabled, &mut flags, 8);
+                // 下拉框可能在本帧切换项目，flags 必须在它之后取，
+                // 否则会把旧项目的勾选写回新项目。
+                let enabled = !running && self.native.is_none();
+                let mut flags = self.working[self.selected];
+
+                // 卡片堆叠后内容变高，缩窗口时用滚动兜底
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let key = self.current_key();
+                        self.path_rect = path_info(ui, &self.store, &key);
+                        ui.add_space(10.0);
+                        self.copy_rect = copy_card(ui, enabled, &mut flags);
+                        ui.add_space(10.0);
+                        other_card(ui, enabled, &mut flags);
+                        ui.add_space(10.0);
+                        self.build_rect = build_card(ui, enabled, &mut flags);
+                        self.working[self.selected] = flags;
+
+                        ui.add_space(14.0);
+                        // 两排按钮都从同一个左边界起排、行距统一
+                        ui.horizontal(|ui| {
+                            self.primary_buttons(ui, ctx, enabled, has_runner);
+                        });
+                        ui.add_space(BTN_ROW_GAP);
+                        ui.horizontal(|ui| {
+                            self.secondary_buttons(ui, ctx);
+                        });
                     });
             });
-            self.working[self.selected] = flags;
+        self.ctrl_rect = ctrl.response.rect;
+    }
 
-            ui.add_space(20.0);
-            let btn_row = ui.horizontal(|ui| {
-                let exec = ui.add_enabled(
-                    enabled,
-                    egui::Button::new(RichText::new("▶  执行").size(15.0).color(Color32::WHITE))
-                        .fill(Color32::from_rgb(0x25, 0x63, 0xEB))
-                        .corner_radius(6.0)
-                        .min_size(egui::vec2(112.0, 36.0)),
-                );
-                if exec.clicked() {
-                    self.run_build(ctx);
+    /// 三个主动作按钮：执行（蓝色主按钮）/ 生成文档 / 停止
+    fn primary_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        enabled: bool,
+        has_runner: bool,
+    ) {
+        if icon_button(ui, Icon::Play, "执行", true, enabled, 168.0).clicked() {
+            self.run_build(ctx);
+        }
+
+        if icon_button(ui, Icon::Doc, "生成文档", false, enabled, 116.0).clicked() {
+            self.run_doc(ctx);
+        }
+
+        if icon_button(ui, Icon::Cube, "龙芯构建", false, enabled, 108.0)
+            .on_hover_text("Docker 环境校验 → 源码同步 → LoongArch64 构建 → 产物回传\n内层构建脚本已编译进 exe，不需要磁盘上的 .sh 文件")
+            .clicked()
+        {
+            self.run_loongarch(ctx);
+        }
+
+        if icon_button(ui, Icon::Stop, "停止", false, has_runner, 92.0)
+            .on_hover_text("只结束本程序启动的 powershell / python 进程；\n其派生的子进程（cmake、wsl 等）不保证一并终止。\n若进程已退出但状态没复位，点这里可手动复位。")
+            .clicked()
+        {
+            if let Some(native) = self.native.as_ref() {
+                native.cancel();
+                self.push(Stream::Err, "[停止] 已请求终止原生任务（在下一个检查点生效）");
+            } else if self.runner.as_ref().is_some_and(|r| r.process_exited()) {
+                // 进程早就退出了，只是残余输出等不到 EOF：手动放手，避免状态卡住
+                self.runner = None;
+                self.status = "已完成".to_string();
+                self.push(Stream::Out, "[提示] 已复位任务状态（进程已退出）。");
+            } else {
+                // 先把借用收在一句里，避免 kill() 的不可变借用与 push() 的可变借用打架
+                let killed = self.runner.as_ref().map(|r| r.kill());
+                match killed {
+                    Some(Ok(())) => self.push(Stream::Err, "[停止] 已请求终止进程"),
+                    Some(Err(e)) => self.push(Stream::Err, e),
+                    None => {}
                 }
+            }
+        }
+    }
 
-                if ui.add_enabled(enabled, plain_btn("生成文档")).clicked() {
-                    self.run_doc(ctx);
+    /// 四个辅助按钮：保存配置 / 重新载入配置 / WiFi / 自检
+    ///
+    /// 与第一行主动作共用同一个左边界（自然按添加顺序从左往右排）。
+    fn secondary_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if icon_button(ui, Icon::Save, "保存配置", false, self.dirty(), 108.0)
+            .on_hover_text("把当前所有项目的勾选写回 config/sdk_config.json")
+            .clicked()
+        {
+            self.save_config();
+        }
+
+        if icon_button(ui, Icon::Reload, "重新载入配置", false, true, 132.0)
+            .on_hover_text("丢弃界面上的改动，重新读 config/sdk_config.json")
+            .clicked()
+        {
+            match ConfigStore::load(&self.layout.sdk_config()) {
+                Ok(s) => {
+                    self.store = s;
+                    self.working = self.store.all_flags();
+                    self.saved = self.working.clone();
+                    self.push(Stream::Out, "[已重载] config/sdk_config.json");
                 }
+                Err(e) => self.push(Stream::Err, e),
+            }
+        }
 
-                if ui
-                    .add_enabled(
-                        running,
-                        egui::Button::new(RichText::new("停止").size(14.0).color(Color32::from_rgb(0xB9, 0x1C, 0x1C)))
-                            .corner_radius(6.0)
-                            .min_size(egui::vec2(76.0, 36.0)),
-                    )
-                    .on_hover_text("只结束本程序启动的 powershell / python 进程；\n其派生的子进程（cmake、wsl 等）不保证一并终止。")
-                    .clicked()
-                {
-                    // 先把借用收在一句里，避免 kill() 的不可变借用与 push() 的可变借用打架
-                    let killed = self.runner.as_ref().map(|r| r.kill());
-                    match killed {
-                        Some(Ok(())) => self.push(Stream::Err, "[停止] 已请求终止进程"),
-                        Some(Err(e)) => self.push(Stream::Err, e),
-                        None => {}
+        if icon_button(ui, Icon::Wifi, "WiFi", false, true, 82.0)
+            .on_hover_text("Rust 原生：读取设备 IP 并让 adb 切换到无线调试（TCP 5555）")
+            .clicked()
+        {
+            self.run_wifi(ctx);
+        }
+
+        if icon_button(ui, Icon::Target, "龙芯检查", false, true, 100.0)
+            .on_hover_text("只校验龙芯构建环境（Docker / 容器 / 编译工具 / 源码 / 预编译库），不构建不回传")
+            .clicked()
+        {
+            self.start_loongarch_task(true);
+        }
+
+        if icon_button(ui, Icon::Shield, "自检", false, true, 82.0)
+            .on_hover_text("检查仓库定位 / 配置文件 / 临时配置覆盖机制（同一套逻辑也是 --selftest）")
+            .clicked()
+        {
+            let (lines, pass) = selftest_lines();
+            for l in lines {
+                let stream = if l.starts_with("[FAIL]") {
+                    Stream::Err
+                } else {
+                    Stream::Out
+                };
+                self.push(stream, l);
+            }
+            self.push(
+                if pass { Stream::Out } else { Stream::Err },
+                if pass { "自检通过。" } else { "自检未通过。" },
+            );
+        }
+    }
+}
+
+/// 路径信息块（放在右侧控制区顶部）：每个字段一行纵向排列，
+/// `version` 实时读自当前项目 `sdk_dir/version.cmake`。
+fn path_info(ui: &mut egui::Ui, store: &ConfigStore, key: &str) -> egui::Rect {
+    let sdk_dir = store.field_of(key, "sdk_dir");
+    // version.cmake 只有几十行，每次重绘读一次即可保证改完版本号立刻反映到界面上。
+    let version = read_version(&sdk_dir).unwrap_or_else(|| "-".to_string());
+    // 中文标签取自设计稿，值全部来自真实配置 / version.cmake，不造假数据
+    let rows = [
+        ("项目根目录", sdk_dir),
+        ("构建输出目录", store.field_of(key, "target_root")),
+        ("SDK 版本", version),
+        ("包名前缀", store.field_of(key, "prefix")),
+        ("库名", store.field_of(key, "lib")),
+    ];
+
+    card_frame()
+        .show(ui, |ui| {
+            card_title(ui, Icon::Folder, "路径信息");
+            for (label, value) in rows {
+                ui.horizontal(|ui| {
+                    let value_w = (ui.available_width() - 92.0 - 34.0).max(60.0);
+                    ui.add_sized(
+                        egui::vec2(92.0, 20.0),
+                        egui::Label::new(RichText::new(label).size(12.5).color(C_MUTED)),
+                    );
+                    let resp = ui.add_sized(
+                        egui::vec2(value_w, 20.0),
+                        egui::Label::new(
+                            RichText::new(&value).monospace().size(12.5).color(C_TEXT),
+                        )
+                        .truncate(),
+                    );
+                    resp.on_hover_text(&value);
+                    // 行尾复制按钮（图标自绘，点击把值写进剪贴板）
+                    let (r, btn) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                    if ui.is_rect_visible(r) {
+                        draw_icon(ui.painter(), r, Icon::Copy, C_MUTED);
                     }
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(plain_btn("自检"))
-                        .on_hover_text("检查仓库定位 / 配置文件 / 临时配置覆盖机制（同一套逻辑也是 --selftest）")
-                        .clicked()
-                    {
-                        let (lines, pass) = selftest_lines();
-                        for l in lines {
-                            let stream = if l.starts_with("[FAIL]") {
-                                Stream::Err
-                            } else {
-                                Stream::Out
-                            };
-                            self.push(stream, l);
-                        }
-                        self.push(
-                            if pass { Stream::Out } else { Stream::Err },
-                            if pass { "自检通过。" } else { "自检未通过。" },
-                        );
-                    }
-
-                    if ui
-                        .add(plain_btn("WiFi"))
-                        .on_hover_text("调用 bat/wifi.bat：读取设备 IP 并让 adb 切换到无线调试（TCP 5555）")
-                        .clicked()
-                    {
-                        self.run_wifi(ctx);
-                    }
-
-                    if ui
-                        .add(plain_btn("重新载入配置"))
-                        .on_hover_text("丢弃界面上的改动，重新读 config/sdk_config.json")
-                        .clicked()
-                    {
-                        match ConfigStore::load(&self.layout.sdk_config()) {
-                            Ok(s) => {
-                                self.store = s;
-                                self.working = self.store.all_flags();
-                                self.saved = self.working.clone();
-                                self.push(Stream::Out, "[已重载] config/sdk_config.json");
-                            }
-                            Err(e) => self.push(Stream::Err, e),
-                        }
-                    }
-
-                    if ui
-                        .add_enabled(self.dirty(), plain_btn("保存配置"))
-                        .on_hover_text("把当前所有项目的勾选写回 config/sdk_config.json")
-                        .clicked()
-                    {
-                        self.save_config();
+                    if btn.on_hover_text("复制").clicked() {
+                        ui.ctx().copy_text(value.clone());
                     }
                 });
-            });
+            }
+        })
+        .response
+        .rect
+}
 
-            // 记下按钮行的真实底边（屏幕坐标），供下一帧计算日志面板高度
-            self.mid_bottom = btn_row.response.rect.bottom();
-        });
+/// 读 `sdk_dir/version.cmake` 里的版本号；文件不存在或没有版本变量时返回 `None`。
+fn read_version(sdk_dir: &str) -> Option<String> {
+    let text = std::fs::read_to_string(Path::new(sdk_dir).join("version.cmake")).ok()?;
+    parse_version_cmake(&text)
+}
+
+/// 解析 CMake 版本文件。文件模板（各项目一致，只是数字不同）：
+/// ```cmake
+/// set(FAP_VERSION_MAJOR 2)
+/// set(FAP_VERSION_MINOR 0)
+/// set(FAP_VERSION_PATCH 1)
+/// set(FAP_VERSION_BUILD 9) # 双数带算法, 单数不带算法
+/// set(FAP_VERSION "${FAP_VERSION_MAJOR}.${FAP_VERSION_MINOR}.${FAP_VERSION_PATCH}.${FAP_VERSION_BUILD}")
+/// ```
+/// 先把字面量 `set()` 收进变量表，再把 `*_VERSION` 里的 `${VAR}` 引用展开；
+/// 没有完整版本字符串时回退为 MAJOR.MINOR.PATCH.BUILD 拼接。
+fn parse_version_cmake(text: &str) -> Option<String> {
+    let mut vars: HashMap<String, String> = HashMap::new();
+    let mut templates: Vec<(String, String)> = Vec::new();
+
+    for line in text.lines() {
+        let Some((name, value)) = cmake_set(line) else {
+            continue;
+        };
+        if value.contains("${") {
+            templates.push((name, value));
+        } else if !value.is_empty() {
+            vars.insert(name, value);
+        }
     }
+
+    for (name, value) in &templates {
+        if name.ends_with("_VERSION") {
+            let mut expanded = value.clone();
+            for (k, v) in &vars {
+                expanded = expanded.replace(&format!("${{{k}}}"), v);
+            }
+            if !expanded.contains("${") {
+                return Some(expanded);
+            }
+        }
+    }
+
+    let part = |suffix: &str| {
+        vars.iter()
+            .find(|(k, _)| k.ends_with(suffix))
+            .map(|(_, v)| v.as_str())
+    };
+    Some(format!(
+        "{}.{}.{}.{}",
+        part("_VERSION_MAJOR")?,
+        part("_VERSION_MINOR")?,
+        part("_VERSION_PATCH")?,
+        part("_VERSION_BUILD")?
+    ))
+}
+
+/// 解析一行 `set(NAME value)`：去掉行尾 `#` 注释、右括号和值两侧引号。
+fn cmake_set(line: &str) -> Option<(String, String)> {
+    let rest = line.trim().strip_prefix("set(")?;
+    let rest = rest.split('#').next().unwrap_or(rest).trim();
+    let rest = rest.strip_suffix(')').unwrap_or(rest).trim();
+    let (name, value) = rest.split_once(char::is_whitespace)?;
+    let value = value.trim().trim_matches('"').trim();
+    Some((name.trim().to_string(), value.to_string()))
+}
+
+/// 日志栏顶部：文档图标 + 标题（左），「清空 ⌄」拆分按钮（右）
+fn log_header(ui: &mut egui::Ui, clear_requested: &mut bool) {
+    ui.horizontal(|ui| {
+        icon(ui, Icon::Doc, C_TEXT);
+        ui.label(RichText::new("输出日志").size(15.0).color(C_TEXT).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let btn = icon_button(ui, Icon::Trash, "清空", false, true, 96.0)
+                .on_hover_text("快捷键 Ctrl+L");
+            if btn.clicked() {
+                *clear_requested = true;
+            }
+            if ui.is_rect_visible(btn.rect) {
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(btn.rect.right() - 18.0, btn.rect.center().y - 6.0),
+                    egui::vec2(12.0, 12.0),
+                );
+                draw_icon(ui.painter(), r, Icon::Chevron, C_MUTED);
+            }
+        });
+    });
+}
+
+/// 把真实输出映射为设计稿的等级标签（[INFO]/[SUCCESS]/[WARN]/[ERROR]）
+fn log_level(line: &Line) -> (&'static str, Color32) {
+    let t = line.text.as_str();
+    if line.stream == Stream::Err
+        || t.starts_with("[FAIL]")
+        || t.contains("失败")
+        || t.contains("错误")
+    {
+        ("[ERROR]", C_RED)
+    } else if t.starts_with("[注意]")
+        || t.starts_with("[停止]")
+        || t.starts_with("[已停止]")
+        || t.starts_with("[WARN]")
+        || t.contains("警告")
+        || t.contains("未通过")
+    {
+        ("[WARN]", C_YELLOW)
+    } else if t.starts_with("[OK]")
+        || t.starts_with("[已保存]")
+        || t.starts_with("[已重载]")
+        || t.starts_with("[进程结束]")
+        || t.contains("成功")
+        || t.contains("完成")
+        || t.contains("通过")
+        || t.contains("已设置")
+    {
+        ("[SUCCESS]", C_GREEN)
+    } else {
+        ("[INFO]", C_BLUE)
+    }
+}
+
+/// 日志正文：时间戳 + 等级标签 + 文本，三列定宽对齐；单行 truncate，超长行 hover 看全文
+fn log_lines(ui: &mut egui::Ui, log: &[Line]) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show_rows(ui, 26.0, log.len(), |ui, rows| {
+            for idx in rows {
+                let line = &log[idx];
+                let (level, color) = log_level(line);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        egui::vec2(62.0, 20.0),
+                        egui::Label::new(
+                            RichText::new(&line.time).monospace().size(12.5).color(C_MUTED),
+                        ),
+                    );
+                    ui.add_sized(
+                        egui::vec2(78.0, 20.0),
+                        egui::Label::new(
+                            RichText::new(level).monospace().size(12.5).color(color),
+                        ),
+                    );
+                    let body = if color == C_RED { C_RED } else { C_TEXT };
+                    let resp = ui.add(
+                        egui::Label::new(RichText::new(&line.text).size(13.0).color(body))
+                            .truncate(),
+                    );
+                    if line.text.chars().count() > 60 {
+                        resp.on_hover_text(&line.text);
+                    }
+                });
+            }
+        });
+}
+
+/// 卡片一：复制进包；返回卡片矩形供布局自检
+fn copy_card(ui: &mut egui::Ui, enabled: bool, flags: &mut Flags) -> egui::Rect {
+    card_frame()
+        .show(ui, |ui| {
+            card_title(ui, Icon::Cube, "复制进包");
+            for i in COPY_IDX {
+                flag_row(ui, enabled, flags, i);
+            }
+        })
+        .response
+        .rect
+}
+
+/// 卡片二：其他选项（设计稿里是独立卡片）
+fn other_card(ui: &mut egui::Ui, enabled: bool, flags: &mut Flags) {
+    card_frame().show(ui, |ui| {
+        card_title(ui, Icon::Gear, "其他选项");
+        flag_row(ui, enabled, flags, 3);
+    });
+}
+
+/// 卡片三：编译目标，两列排布；返回卡片矩形供布局自检
+fn build_card(ui: &mut egui::Ui, enabled: bool, flags: &mut Flags) -> egui::Rect {
+    card_frame()
+        .show(ui, |ui| {
+            card_title(ui, Icon::Target, "编译目标");
+            ui.columns(2, |cols| {
+                for &i in &BUILD_LEFT {
+                    flag_row(&mut cols[0], enabled, flags, i);
+                }
+                for &i in &BUILD_RIGHT {
+                    flag_row(&mut cols[1], enabled, flags, i);
+                }
+            });
+        })
+        .response
+        .rect
 }
 
 /// 装一个含汉字的字体，否则界面全是豆腐块
@@ -805,29 +1583,50 @@ fn tune_style(ctx: &egui::Context) {
         .text_styles
         .insert(egui::TextStyle::Heading, egui::FontId::proportional(21.0));
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    ctx.set_style(style);
+
+    // 设计稿：深蓝黑底 + 略浅的卡片。只改背景与默认描边，不用
+    // override_text_color（它会把日志等级标签的彩色也一并覆盖掉）。
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = C_BG;
+    v.window_fill = C_BG;
+    v.extreme_bg_color = C_CARD;
+    v.faint_bg_color = C_CARD_HOVER;
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.bg_fill = C_CARD;
+        w.weak_bg_fill = C_CARD;
+        w.fg_stroke = egui::Stroke::new(1.0, C_TEXT);
+        w.bg_stroke = egui::Stroke::new(1.0, C_BORDER);
+    }
+    v.widgets.hovered.weak_bg_fill = C_CARD_HOVER;
+    v.widgets.active.weak_bg_fill = C_CARD_HOVER;
+    v.selection.bg_fill = C_BLUE;
+    style.visuals = v;
+
+    // ⚠️ egui 的 Style 按 Theme(Dark/Light) 各存一份，运行时跟随系统主题选择。
+    // 只 set_style() 会只改「当前主题」那一份：在浅色系统的机器上，ComboBox 等
+    // 没有显式设色的控件仍会用浅色默认样式（白底 + 看不见的浅色文字）。
+    // 两个主题都写成同一套深色样式，保证任何系统主题下外观一致。
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
 }
 
-/// 普通动作按钮（描边、圆角）
-fn plain_btn(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text.to_owned()).size(14.0))
-        .corner_radius(6.0)
-        .min_size(egui::vec2(96.0, 34.0))
-}
-
-/// 卡片里的一行勾选项：主标签 + 灰色小字说明
+/// 卡片里的一行：标签靠左、iOS 开关靠右（设计稿样式）
 fn flag_row(ui: &mut egui::Ui, enabled: bool, flags: &mut Flags, i: usize) {
     let mut v = flags.get(i);
     ui.horizontal(|ui| {
-        let resp = ui.add_enabled(enabled, egui::Checkbox::new(&mut v, FLAG_LABELS[i]));
-        if resp.changed() {
-            flags.set(i, v);
-        }
-        ui.label(
-            RichText::new(FLAG_HINTS[i])
-                .size(12.0)
-                .color(ui.visuals().weak_text_color()),
-        );
+        ui.label(RichText::new(FLAG_LABELS[i]).size(13.5).color(C_TEXT))
+            .on_hover_text(FLAG_HINTS[i]);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if toggle(ui, enabled, &mut v).changed() {
+                flags.set(i, v);
+            }
+        });
     });
 }
 
@@ -835,8 +1634,49 @@ fn flag_row(ui: &mut egui::Ui, enabled: bool, flags: &mut Flags, i: usize) {
 mod tests {
     use super::*;
 
-    /// 断言：日志面板顶边与中部内容底边之差 = LOG_GAP（与按钮上方那段间距一致）
-    fn gap_after_frames(inner: &mut Inner, size: egui::Vec2) -> f32 {
+    #[test]
+    fn parse_version_cmake_expands_vars_and_skips_comments() {
+        let text = r#"
+set(FAP_VERSION_MAJOR 2)
+set(FAP_VERSION_MINOR 0)
+set(FAP_VERSION_PATCH 1)
+set(FAP_VERSION_BUILD 9) #双数带算法, 单数不带算法
+# 完整版本字符串
+set(FAP_VERSION "${FAP_VERSION_MAJOR}.${FAP_VERSION_MINOR}.${FAP_VERSION_PATCH}.${FAP_VERSION_BUILD}")
+"#;
+        assert_eq!(parse_version_cmake(text).as_deref(), Some("2.0.1.9"));
+    }
+
+    #[test]
+    fn parse_version_cmake_falls_back_to_four_parts() {
+        let text = "set(X_VERSION_MAJOR 1)\nset(X_VERSION_MINOR 0)\n\
+                    set(X_VERSION_PATCH 51)\nset(X_VERSION_BUILD 85)\n";
+        assert_eq!(parse_version_cmake(text).as_deref(), Some("1.0.51.85"));
+    }
+
+    #[test]
+    fn parse_version_cmake_returns_none_without_version_vars() {
+        assert_eq!(parse_version_cmake("find_package(Git QUIET)\n"), None);
+    }
+
+    /// 集成：本机存在 version.cmake 的项目都能按 `sdk_dir/version.cmake` 读到版本号
+    #[test]
+    fn read_version_from_configured_projects() {
+        let layout = Layout::discover().expect("仓库定位失败：请在 BuildTools 目录下运行测试");
+        let store = ConfigStore::load(&layout.sdk_config()).expect("读取 sdk_config.json 失败");
+        for key in store.keys() {
+            let sdk_dir = store.field_of(key, "sdk_dir");
+            if !Path::new(&sdk_dir).join("version.cmake").is_file() {
+                continue; // 该项目目录不在本机，跳过
+            }
+            let v = read_version(&sdk_dir)
+                .unwrap_or_else(|| panic!("项目 {key} 的 version.cmake 解析不出版本号"));
+            assert!(!v.is_empty(), "项目 {key} 版本号为空");
+        }
+    }
+
+    /// 跑几帧让面板尺寸稳定，返回 (日志栏矩形, 控制区矩形)
+    fn panels_after_frames(inner: &mut Inner, size: egui::Vec2) -> (egui::Rect, egui::Rect) {
         let ctx = egui::Context::default();
         for _ in 0..4 {
             let raw = egui::RawInput {
@@ -845,22 +1685,138 @@ mod tests {
             };
             let _ = ctx.run(raw, |ctx| inner.ui(ctx));
         }
-        inner.log_top - inner.mid_bottom
+        (inner.log_rect, inner.ctrl_rect)
     }
 
+    /// 跑几帧让面板尺寸稳定，返回 (复制进包卡片矩形, 编译目标卡片矩形)
+    fn cards_after_frames(inner: &mut Inner, size: egui::Vec2) -> (egui::Rect, egui::Rect) {
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| inner.ui(ctx));
+        }
+        (inner.copy_rect, inner.build_rect)
+    }
+
+    /// 断言：两张卡片上下堆叠、左边界对齐（不是左右并排）
     #[test]
-    fn log_gap_matches_button_gap() {
+    fn cards_stacked_vertically() {
         let mut inner = Inner::try_new().expect("仓库定位失败：请在 BuildTools 目录下运行测试");
         for size in [
-            egui::vec2(1040.0, 780.0),
-            egui::vec2(900.0, 640.0),
-            egui::vec2(1280.0, 900.0),
+            egui::vec2(DEFAULT_WINDOW_WIDTH, 840.0),
+            egui::vec2(1360.0, 840.0),
+            egui::vec2(1000.0, 700.0),
+            egui::vec2(1920.0, 1080.0),
         ] {
-            let gap = gap_after_frames(&mut inner, size);
+            let (copy, build) = cards_after_frames(&mut inner, size);
             assert!(
-                (gap - LOG_GAP).abs() < 1.0,
-                "窗口 {size:?} 下日志间距 {gap}，期望 {LOG_GAP}"
+                copy.width() > 100.0 && build.width() > 100.0,
+                "窗口 {size:?} 下卡片被挤没了：copy={copy:?} build={build:?}"
             );
+            assert!(
+                build.top() >= copy.bottom() - 1.0,
+                "窗口 {size:?} 下两张卡片仍是左右并排：copy={copy:?} build={build:?}"
+            );
+            assert!(
+                (copy.left() - build.left()).abs() < 1.0,
+                "窗口 {size:?} 下两张卡片左边界没对齐：copy={copy:?} build={build:?}"
+            );
+        }
+    }
+
+    /// 断言：默认窗口下日志栏收缩到约 780（1040 的 3/4）、右侧控制区仍约 500，
+    /// 窗口总宽 = 两者之和（1280），多出来的宽度没有回流到右侧。
+    #[test]
+    fn default_window_wide_log_narrow_controls() {
+        let mut inner = Inner::try_new().expect("仓库定位失败：请在 BuildTools 目录下运行测试");
+        let (log, ctrl) =
+            panels_after_frames(&mut inner, egui::vec2(DEFAULT_WINDOW_WIDTH, 840.0));
+        assert!(
+            (log.width() - LOG_DEFAULT_WIDTH).abs() < 20.0,
+            "日志栏应收缩到约 {LOG_DEFAULT_WIDTH}：log={log:?} ctrl={ctrl:?}"
+        );
+        assert!(
+            (ctrl.width() - CTRL_DEFAULT_WIDTH).abs() < 20.0,
+            "右侧控制区应保持约 {CTRL_DEFAULT_WIDTH}：ctrl={ctrl:?} log={log:?}"
+        );
+        assert!(
+            log.width() > ctrl.width() * 1.4,
+            "日志栏应明显宽于控制区：log={log:?} ctrl={ctrl:?}"
+        );
+    }
+
+    /// 断言：日志栏在左、控制区在右，左右相邻而不是上下堆叠
+    #[test]
+    fn log_left_controls_right_not_stacked() {
+        let mut inner = Inner::try_new().expect("仓库定位失败：请在 BuildTools 目录下运行测试");
+        for size in [
+            egui::vec2(DEFAULT_WINDOW_WIDTH, 840.0),
+            egui::vec2(1360.0, 840.0),
+            egui::vec2(1000.0, 700.0),
+            egui::vec2(1920.0, 1080.0),
+        ] {
+            let (log, ctrl) = panels_after_frames(&mut inner, size);
+            assert!(
+                log.width() > 100.0 && ctrl.width() > 100.0,
+                "窗口 {size:?} 下有面板被挤没了：log={log:?} ctrl={ctrl:?}"
+            );
+            assert!(
+                log.right() <= ctrl.left() + 1.0,
+                "窗口 {size:?} 下日志栏与控制区仍是上下排列：log={log:?} ctrl={ctrl:?}"
+            );
+        }
+    }
+
+    /// 断言：原顶部栏整行已移除，两栏都顶到窗口顶部；项目下拉框移到右侧控制区、
+    /// 路径信息上方且紧邻（不再横跨整个窗口）。
+    #[test]
+    fn no_top_bar_combo_above_path_info() {
+        let mut inner = Inner::try_new().expect("仓库定位失败：请在 BuildTools 目录下运行测试");
+        let (log, ctrl) =
+            panels_after_frames(&mut inner, egui::vec2(DEFAULT_WINDOW_WIDTH, 840.0));
+        assert!(
+            log.top() < 20.0 && ctrl.top() < 20.0,
+            "顶部栏应整行移除、两栏从窗口顶部开始：log={log:?} ctrl={ctrl:?}"
+        );
+        let combo = inner.project_rect;
+        let path = inner.path_rect;
+        assert!(
+            combo.left() >= ctrl.left() - 1.0 && combo.right() <= ctrl.right() + 1.0,
+            "项目下拉框应在右侧控制区内：combo={combo:?} ctrl={ctrl:?}"
+        );
+        assert!(
+            combo.bottom() <= path.top() + 1.0,
+            "项目下拉框应在路径信息上方：combo={combo:?} path={path:?}"
+        );
+        assert!(
+            path.top() - combo.bottom() < 30.0,
+            "下拉框与路径信息之间不应留一大段空白：combo={combo:?} path={path:?}"
+        );
+    }
+
+    /// 断言：日志等级标签按真实输出内容映射为设计稿的四种等级
+    #[test]
+    fn log_level_maps_real_output() {
+        let level = |stream, text| log_level(&Line::new(stream, text)).0;
+        assert_eq!(level(Stream::Out, "构建工具初始化完成"), "[SUCCESS]");
+        assert_eq!(level(Stream::Out, "项目: MIAXIS"), "[INFO]");
+        assert_eq!(level(Stream::Out, "[OK] 自检通过"), "[SUCCESS]");
+        assert_eq!(level(Stream::Out, "[注意] 残余输出不再等待"), "[WARN]");
+        assert_eq!(level(Stream::Err, "编译失败"), "[ERROR]");
+    }
+
+    /// 断言：每行日志都带 HH:MM:SS 时间戳（设计稿第一列）
+    #[test]
+    fn log_lines_have_timestamp() {
+        let line = Line::new(Stream::Out, "hello");
+        let parts: Vec<&str> = line.time.split(':').collect();
+        assert_eq!(parts.len(), 3, "时间戳应为 HH:MM:SS：{}", line.time);
+        for p in parts {
+            assert_eq!(p.len(), 2, "时间戳每段应两位：{}", line.time);
+            assert!(p.chars().all(|c| c.is_ascii_digit()));
         }
     }
 }

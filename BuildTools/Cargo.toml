@@ -7,6 +7,8 @@ edition = "2024"
 # GUI。用 0.31.x：MSRV 1.81，是本机 rustc 1.92 可用的、API 稳定成熟的一支
 # （0.35/0.36 做了大改：App::ui 取代 App::update、TopBottomPanel 被移除等）
 eframe = "0.31"
+# 取原生窗口 HWND，给 Windows 标题栏套 DWM 深色模式（版本与 eframe 传递依赖一致）
+raw-window-handle = "0.6"
 # ps/sdk_config.json 要原样保留未知字段与键顺序（preserve_order = 用 IndexMap 而非 BTreeMap 排序）
 serde = { version = "1", default-features = false } # 只用 Serialize trait（save 按仓库格式序列化）
 serde_json = { version = "1", features = ["preserve_order"] }

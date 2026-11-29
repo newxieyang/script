@@ -13,8 +13,13 @@
 
 mod app;
 mod config;
+mod embedded;
+mod loongarch;
+mod loongarch_scripts;
+mod native_runner;
 mod repo;
 mod runner;
+mod wifi;
 
 use eframe::egui;
 
@@ -25,16 +30,29 @@ fn main() -> Result<(), eframe::Error> {
         std::process::exit(code);
     }
 
+    // 龙芯环境检查（不构建）：cargo run -- --loong-check
+    if std::env::args().skip(1).any(|a| a == "--loong-check") {
+        let code = loongarch::selftest_check();
+        std::process::exit(code);
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("OXi SDK Build Tools")
-        .with_inner_size([1040.0, 780.0])
-        .with_min_inner_size([780.0, 540.0]);
+        // 与 app.rs 的 LOG_DEFAULT_WIDTH / CTRL_DEFAULT_WIDTH 配套：日志 780 + 右侧控制区 500
+        // = 窗口 1280。日志收缩时窗口跟着收窄，右侧始终保持 500；窗口仍可自由拉宽。
+        .with_inner_size([app::DEFAULT_WINDOW_WIDTH, 840.0])
+        // 最小宽度兜住卡片 + 两排按钮；两张卡片上下堆叠后内容变高，最小高度也相应抬高。
+        .with_min_inner_size([1000.0, 700.0])
+        .with_resizable(true);
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
 
     let options = eframe::NativeOptions {
         viewport,
+        // 双击 exe 启动时把窗口放到主显示器正中。eframe 在恢复「上次窗口位置」之后
+        // 才应用这个开关，所以即使上次退出时窗口被拖到角落，每次启动仍会居中。
+        centered: true,
         ..Default::default()
     };
 

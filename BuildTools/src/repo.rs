@@ -80,10 +80,6 @@ impl Layout {
         self.root.join("py").join("genSDKAPI.py")
     }
 
-    pub fn py_dir(&self) -> PathBuf {
-        self.root.join("py")
-    }
-
     /// adb 无线调试脚本：取设备 IP 并让 adb 切到 TCP 5555。
     pub fn wifi_script(&self) -> PathBuf {
         self.root.join("bat").join("wifi.bat")

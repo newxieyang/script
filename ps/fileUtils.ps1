@@ -133,7 +133,11 @@ function Copy-DirectoryFiltered {
     if (Test-Path -LiteralPath $DstDir) { Remove-DirectorySafe $DstDir }
     New-SafeDirectory $DstDir
 
-    $robocopyArgs = @($SrcDir, $DstDir, "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/nc", "/ns", "/np")
+    # 限制重试：robocopy 默认 /R:1000000 /W:30，目标文件被占用时会重试 100 万次、
+    # 每次干等 30 秒，表现为脚本永久卡死（日志用 /np 静默，看着像"执行完了"但按钮一直禁用）。
+    # /R:2 /W:2 让被占用的文件最多重试 2 次、间隔 2 秒即失败，交由下方 exit>=8 的 throw
+    # 明确报错退出，父 powershell 随之结束，GUI 才能正常收尾、按钮恢复。
+    $robocopyArgs = @($SrcDir, $DstDir, "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/nc", "/ns", "/np", "/R:2", "/W:2")
     if ($ExcludeNames.Count -gt 0) {
         $robocopyArgs += ($ExcludeNames | ForEach-Object { "/XD"; $_ })
     }

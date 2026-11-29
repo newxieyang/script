@@ -24,6 +24,31 @@ pub enum Stream {
 pub struct Line {
     pub stream: Stream,
     pub text: String,
+    /// 行产生时刻（本地时间 HH:MM:SS），日志面板按设计稿显示在第一列
+    pub time: String,
+}
+
+impl Line {
+    pub fn new(stream: Stream, text: impl Into<String>) -> Self {
+        Line {
+            stream,
+            text: text.into(),
+            time: local_hms(),
+        }
+    }
+}
+
+/// 本地时钟 HH:MM:SS。不引 chrono：本机为东八区，用 epoch 秒 + 固定偏移即可。
+/// 若以后要跨时区使用，改这里换成系统时区 API。
+fn local_hms() -> String {
+    const TZ_OFFSET_SECS: u64 = 8 * 3600;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        + TZ_OFFSET_SECS;
+    let day = secs % 86_400;
+    format!("{:02}:{:02}:{:02}", day / 3600, (day / 60) % 60, day % 60)
 }
 
 enum Event {
@@ -127,6 +152,13 @@ impl Runner {
         self.exit_code.is_none()
     }
 
+    /// 进程本身是否已退出（`try_wait` 确认过）。
+    /// 与 `is_running` 的区别：`is_running` 还要等残余输出排空/宽限期收尾，
+    /// 而界面只需要知道「进程还活不活着」来决定按钮禁用态。
+    pub fn process_exited(&self) -> bool {
+        self.exited
+    }
+
     pub fn kill(&self) -> Result<(), String> {
         self.killed.store(true, Ordering::SeqCst);
         let mut child = self.child.lock().map_err(|_| "进程句柄已失效".to_string())?;
@@ -144,10 +176,7 @@ impl Runner {
 
         if !self.banner_sent {
             self.banner_sent = true;
-            out.push(Line {
-                stream: Stream::Out,
-                text: format!("> {}", self.banner),
-            });
+            out.push(Line::new(Stream::Out, format!("> {}", self.banner)));
         }
 
         // 1) 进程级退出检测：不等管道 EOF（孙进程可能一直握着句柄）
@@ -192,21 +221,20 @@ impl Runner {
                     .and_then(|s| s.code())
                     .unwrap_or(-1);
                 if !closed {
-                    out.push(Line {
-                        stream: Stream::Out,
-                        text: "[注意] 进程已退出，但其派生的后台进程仍占用输出管道，残余输出不再等待"
-                            .to_string(),
-                    });
+                    out.push(Line::new(
+                        Stream::Out,
+                        "[注意] 进程已退出，但其派生的后台进程仍占用输出管道，残余输出不再等待",
+                    ));
                 }
                 let killed = self.killed.load(Ordering::SeqCst);
-                out.push(Line {
-                    stream: if code == 0 { Stream::Out } else { Stream::Err },
-                    text: if killed {
+                out.push(Line::new(
+                    if code == 0 { Stream::Out } else { Stream::Err },
+                    if killed {
                         format!("[已停止] 退出码 {code}")
                     } else {
                         format!("[进程结束] 退出码 {code}")
                     },
-                });
+                ));
                 self.exit_code = Some(code);
             }
         }
@@ -236,10 +264,10 @@ where
         for i in 0..pending.len() {
             if pending[i] == b'\n' || pending[i] == b'\r' {
                 if i > start {
-                    let _ = tx.send(Event::Line(Line {
+                    let _ = tx.send(Event::Line(Line::new(
                         stream,
-                        text: decode(&pending[start..i]),
-                    }));
+                        decode(&pending[start..i]),
+                    )));
                 }
                 start = i + 1;
             }
@@ -251,10 +279,7 @@ where
     }
 
     if !pending.is_empty() {
-        let _ = tx.send(Event::Line(Line {
-            stream,
-            text: decode(&pending),
-        }));
+        let _ = tx.send(Event::Line(Line::new(stream, decode(&pending))));
     }
 }
 
@@ -263,5 +288,48 @@ fn decode(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
         Err(_) => encoding_rs::GBK.decode(bytes).0.into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：短命进程退出后，`poll()` 必须把状态收尾（exit_code 置上），
+    /// 且 `process_exited()` 为真 —— 界面就是靠后者解除「执行」的禁用态。
+    #[test]
+    fn quick_process_exits_and_finalizes() {
+        let spec = if cfg!(windows) {
+            SpawnSpec {
+                program: "cmd".to_string(),
+                args: vec!["/C".to_string(), "echo ok".to_string()],
+                cwd: None,
+                envs: Vec::new(),
+                banner: "cmd /C echo ok".to_string(),
+            }
+        } else {
+            SpawnSpec {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "echo ok".to_string()],
+                cwd: None,
+                envs: Vec::new(),
+                banner: "sh -c 'echo ok'".to_string(),
+            }
+        };
+
+        let mut runner = Runner::spawn(spec, || {}).expect("启动子进程失败");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let _ = runner.poll();
+            if !runner.is_running() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "进程退出后 Runner 未收尾（「执行」会一直禁用）"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(runner.process_exited());
     }
 }
