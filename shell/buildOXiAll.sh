@@ -298,6 +298,89 @@ read_version()
     echo "Output root: ${VERSION_DIR}"
 }
 
+# Thales/NFIQ2 needs cv::ml::RTrees::create, but the prebuilt libopencv_world.so
+# does NOT contain the ml module. Build a separate static libopencv_ml.a with the
+# same toolchain as FAP60 and install it into libOpenCV460.
+#   $1 = target arch: x64 | aarch64
+ensure_nfiq2_opencv_ml()
+{
+    local TARGET_ARCH="$1"
+    local opencv_src="${THIRD_PARTY_DIR}/NFIQ2/opencv"
+    local opencv_build="${THIRD_PARTY_DIR}/NFIQ2/build-opencv-ml-linux-${TARGET_ARCH}"
+    local ml_lib="${opencv_build}/lib/libopencv_ml.a"
+    local install_dir="${THIRD_PARTY_DIR}/libOpenCV460/lib/Linux/${TARGET_ARCH}"
+
+    # Only when this really is a Thales tree (NFIQ2 sources present)
+    if [ ! -f "${opencv_src}/CMakeLists.txt" ]; then
+        return 0
+    fi
+    if [ -f "${ml_lib}" ] && [ -f "${install_dir}/libopencv_ml.a" ]; then
+        echo "[NFIQ2] libopencv_ml.a already present for ${TARGET_ARCH}"
+        return 0
+    fi
+
+    echo "[NFIQ2] building libopencv_ml.a (${TARGET_ARCH})..."
+    # Clear any stale dir: a leftover CMakeCache with a different generator
+    # (e.g. the Windows VS build reusing this name) makes configure fail.
+    rm -rf "${opencv_build}"
+    mkdir -p "${opencv_build}/lib"
+
+    local ML_ARGS=(
+        -S "${opencv_src}"
+        -B "${opencv_build}"
+        -G Ninja
+        "-DCMAKE_MAKE_PROGRAM=${WSL_NINJA:-ninja}"
+        -DCMAKE_BUILD_TYPE=Release
+        -DBUILD_LIST=ml
+        -DBUILD_SHARED_LIBS=OFF
+        -DBUILD_WITH_STATIC_CRT=OFF
+        -DBUILD_TESTS=OFF
+        -DBUILD_PERF_TESTS=OFF
+        -DBUILD_EXAMPLES=OFF
+        -DBUILD_opencv_apps=OFF
+        -DBUILD_JAVA=OFF
+        -DBUILD_opencv_python3=OFF
+        -DBUILD_opencv_videoio=OFF
+        -DBUILD_opencv_video=OFF
+        -DBUILD_opencv_highgui=OFF
+        -DBUILD_opencv_imgcodecs=OFF
+        -DBUILD_opencv_dnn=OFF
+        -DBUILD_opencv_objdetect=OFF
+        -DWITH_IPP=OFF
+        -DWITH_OPENCL=OFF
+        -DWITH_CUDA=OFF
+        -DWITH_FFMPEG=OFF
+        -DWITH_GTK=OFF
+        -DWITH_ITT=OFF
+        -DWITH_OPENJPEG=OFF
+        -DWITH_PROTOBUF=OFF
+        -DWITH_QUIRC=OFF
+        -DWITH_ADE=OFF
+        -Wno-dev
+    )
+    if [ "${TARGET_ARCH}" = "aarch64" ]; then
+        ML_ARGS+=( "-DCMAKE_TOOLCHAIN_FILE=${AARCH64_TOOLCHAIN_FILE}" )
+    fi
+    echo "[NFIQ2] cmake: ${WSL_CMAKE:-cmake} ${ML_ARGS[*]}"
+    "${WSL_CMAKE:-cmake}" "${ML_ARGS[@]}"
+    "${WSL_CMAKE:-cmake}" --build "${opencv_build}" --target opencv_ml --parallel "${BUILD_JOBS}"
+
+    local found
+    found="$(find "${opencv_build}" -name libopencv_ml.a -type f -print -quit)"
+    if [ -z "${found}" ]; then
+        echo "[ERROR] libopencv_ml.a not produced for ${TARGET_ARCH}" >&2
+        return 1
+    fi
+    if [ "${found}" != "${ml_lib}" ]; then
+        cp -f "${found}" "${ml_lib}"
+    fi
+
+    # Install into libOpenCV460 so CMake can find it by platform path.
+    mkdir -p "${install_dir}"
+    cp -f "${ml_lib}" "${install_dir}/libopencv_ml.a"
+    echo "[NFIQ2] installed: ${install_dir}/libopencv_ml.a"
+}
+
 build_platform_linux()
 {
     local PLATFORM="$1"
@@ -315,6 +398,11 @@ build_platform_linux()
     mkdir -p "${CCACHE_DIR}"
     export CCACHE_MAXSIZE=10G
     ccache --set-config=max_size="${CCACHE_MAXSIZE}"
+
+    # Thales/NFIQ2 needs cv::ml::RTrees::create; the prebuilt libopencv_world.so
+    # lacks the ml module. Build + install a static libopencv_ml.a first.
+    echo "[NFIQ2] ensuring opencv_ml for ${OUT_PLATFORM_DIR}..."
+    ensure_nfiq2_opencv_ml "${OUT_PLATFORM_DIR}"
 
     local TYPE STATIC LIB_NAME BUILD_DIR OUTPUT_DIR LIB_PATH
     for TYPE in "${BUILD_TYPES[@]}"; do

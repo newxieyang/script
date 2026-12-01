@@ -255,7 +255,9 @@ if ($sdkConfig.build_linux) {
         foreach ($bd in @(Get-LinuxBuildDirs -SdkDir $SdkRoot -Version $version -Prefix $linuxPrefix -Arch $arch)) {
             if ($buildDirs -notcontains $bd) { $buildDirs += $bd }
         }
-        foreach ($bd in $buildDirs) { $n += (Copy-LinuxLibFiles -SrcDir $bd -DstDir $dst) }
+        # 先到先得：outRoot 的新库先拷，build_temp static 里的旧库按同名跳过
+        $seenLibs = @{}
+        foreach ($bd in $buildDirs) { $n += (Copy-LinuxLibFiles -SrcDir $bd -DstDir $dst -Seen $seenLibs) }
 
         # 依赖解析要用带 build.ninja 的那个构建目录
         foreach ($bd in $buildDirs) {

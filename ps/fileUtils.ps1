@@ -155,7 +155,9 @@ function Copy-FilesBySuffix {
     param(
         [Parameter(Mandatory)][string]$SrcRoot,
         [Parameter(Mandatory)][string]$DstDir,
-        [Parameter(Mandatory)][string[]]$SuffixList
+        [Parameter(Mandatory)][string[]]$SuffixList,
+        # 按文件名排除（工程改名后残留的旧 exe 等）
+        [string[]]$ExcludeNames = @()
     )
     if (-not (Test-Path -LiteralPath $SrcRoot -PathType Container)) {
         Write-Host "[跳过] 源目录不存在: $SrcRoot"
@@ -166,6 +168,7 @@ function Copy-FilesBySuffix {
     Get-ChildItem -Path $SrcRoot -Recurse -File -ErrorAction SilentlyContinue |
         Where-Object {
             $name = $_.Name
+            if ($ExcludeNames -contains $name) { return $false }
             $SuffixList | Where-Object { $name.EndsWith($_) }
         } |
         ForEach-Object {

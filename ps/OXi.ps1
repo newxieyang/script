@@ -449,7 +449,9 @@ function Copy-LinuxBuildLibs {
         $dst = $archDirs[$arch]
         $srcs = @(Get-LinuxBuildDirs -SdkDir $SdkDir -Version $Version -Prefix $Prefix -Arch $arch)
         $total = 0
-        foreach ($s in $srcs) { $total += (Copy-LinuxLibFiles -SrcDir $s -DstDir $dst) }
+        # 先到先得：outRoot/shared 的新库先拷，static 目录里的旧库按同名跳过
+        $seenLibs = @{}
+        foreach ($s in $srcs) { $total += (Copy-LinuxLibFiles -SrcDir $s -DstDir $dst -Seen $seenLibs) }
 
         # 静态库：只拷 .a（.so 归上面的 shared 目录），构建目录里 .a/.so 是同一份产物
         if ($staticArchDirs.ContainsKey($arch)) {

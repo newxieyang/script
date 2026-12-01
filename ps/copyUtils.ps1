@@ -405,20 +405,27 @@ function Copy-LinuxLibFiles {
         .DESCRIPTION
             WSL 下建的 .so 多为符号链接（libonnxruntime.so → libonnxruntime.so.1），
             robocopy 会拷成 0 字节，所以按文件逐个 Copy-Item（跟随链接取真实内容）。
+            批次内按文件名去重（先到先得）：Get-LinuxBuildDirs 的候选顺序是
+            outRoot(新) → shared(新) → static(旧)，若不去重，最后拷的 static 旧库
+            会把前面刚拷进去的新库覆盖掉（2026-12-01 aarch64 实际踩过）。
         .OUTPUTS
             [int] 实际拷贝的文件数
     #>
     param(
         [Parameter(Mandatory)][string]$SrcDir,
-        [Parameter(Mandatory)][string]$DstDir
+        [Parameter(Mandatory)][string]$DstDir,
+        # 整批调用共享同一个 hashtable；不传则每次独立（其它调用方行为不变）
+        [hashtable]$Seen = @{}
     )
     if (-not (Test-Path -LiteralPath $SrcDir -PathType Container)) { return 0 }
     $copied = 0
     New-SafeDirectory $DstDir
     foreach ($f in @(Get-ChildItem -LiteralPath $SrcDir -File -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -match '\.so(\.\d+)*$' })) {
+        if ($Seen.ContainsKey($f.Name)) { continue }
         try {
             Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $DstDir $f.Name) -Force -ErrorAction Stop
+            $Seen[$f.Name] = $true
             $copied++
         } catch {
             Write-Warning "[Linux 库] 复制失败: $($f.Name) ($($_.Exception.Message))"
@@ -658,7 +665,17 @@ function Copy-WinExe {
             continue
         }
         Write-Host "[$arch 产物目录] $src"
-        Copy-FilesBySuffix -SrcRoot $src -DstDir $dst -SuffixList @(".exe", ".dll")
+        # 工程改名后旧 exe 会残留在构建目录里（如 Thales 的 GSerMFC_x64.exe，
+        # 10-23 已改名 OXiMFC），按 mtime 只保留最新编出的那个，避免把废弃程序
+        # 一起打包。目录里只有一个 exe 时不排除，其它 SDK 行为不变。
+        $exeCandidates = @(Get-ChildItem -LiteralPath $src -Recurse -File -Filter "*.exe" -ErrorAction SilentlyContinue)
+        $staleExes = @()
+        if ($exeCandidates.Count -gt 1) {
+            $newestExe = $exeCandidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $staleExes = @($exeCandidates | Where-Object { $_.Name -ne $newestExe.Name } | ForEach-Object { $_.Name })
+            if ($staleExes.Count -gt 0) { Write-Host "  [$arch] 排除旧 exe: $($staleExes -join ', ')" }
+        }
+        Copy-FilesBySuffix -SrcRoot $src -DstDir $dst -SuffixList @(".exe", ".dll") -ExcludeNames $staleExes
 
         # demo 是 VS 工程，产物目录里只有 exe + FAP.dll；FAPAlgo 与 opencv / onnxruntime 只在
         # SDK 的构建目录里（算法库独立成 DLL 后必须同目录部署，否则 demo 一跑就加载失败）。
