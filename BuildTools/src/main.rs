@@ -16,6 +16,7 @@ mod config;
 mod embedded;
 mod loongarch;
 mod loongarch_scripts;
+mod logger;
 mod native_runner;
 mod repo;
 mod runner;

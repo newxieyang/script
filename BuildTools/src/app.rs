@@ -2,6 +2,7 @@
 
 use crate::config::{ConfigStore, FLAG_HINTS, FLAG_KEYS, Flags};
 use crate::embedded;
+use crate::logger::{self, FileLogger};
 use crate::loongarch::{LoongBuilder, LoongOptions};
 use crate::native_runner::NativeTask;
 use crate::repo::Layout;
@@ -658,6 +659,8 @@ struct Inner {
     working: Vec<Flags>,
     saved: Vec<Flags>,
     log: Vec<Line>,
+    /// 文件日志：界面每写一行就同步落盘到仓库根的 OXi_buildTools.log
+    file_logger: FileLogger,
     runner: Option<Runner>,
     /// Rust 原生任务（WiFi / 龙芯构建），与子进程 runner 互斥
     native: Option<NativeTask>,
@@ -713,6 +716,22 @@ impl Inner {
             ),
         ];
 
+        // 文件日志落在 exe 所在目录（用户双击 release 版时日志就在 exe 旁），
+        // 取不到 exe 路径才回退到仓库根。初始引导行也一并落盘。
+        let log_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| layout.root().to_path_buf());
+        let file_logger = FileLogger::new(&log_dir);
+        let mut log = log;
+        log.push(Line::new(
+            Stream::Out,
+            format!("日志文件: {}", file_logger.path().display()),
+        ));
+        for line in &log {
+            logger::persist(&file_logger, line);
+        }
+
         Ok(Inner {
             layout,
             store,
@@ -720,6 +739,7 @@ impl Inner {
             working,
             saved,
             log,
+            file_logger,
             runner: None,
             native: None,
             status: "就绪".to_string(),
@@ -745,13 +765,23 @@ impl Inner {
     }
 
     fn push(&mut self, stream: Stream, text: impl Into<String>) {
-        self.log.push(Line::new(stream, text));
+        let line = Line::new(stream, text);
+        logger::persist(&self.file_logger, &line);
+        self.log.push(line);
+    }
+
+    /// 落盘并追加一条已构造好的 Line（子进程/原生任务输出用）。
+    fn push_line(&mut self, line: Line) {
+        logger::persist(&self.file_logger, &line);
+        self.log.push(line);
     }
 
     /// 每帧把子进程/原生任务新产生的输出搬进面板；结束后收尾。
     fn drain_runner(&mut self) {
-        // 子进程任务
+        // 子进程任务。runner 是 &mut 借用，期间不能调 &mut self 的方法，
+        // 先把新增行收进临时 vec，退出借用后再统一 push_line（落盘 + 进面板）。
         let mut runner_done = false;
+        let mut runner_lines = Vec::new();
         if let Some(runner) = self.runner.as_mut() {
             let mut finished: Option<String> = None;
             for line in runner.poll() {
@@ -760,7 +790,7 @@ impl Inner {
                 } else if line.text.starts_with("[已停止]") {
                     finished = Some("已停止".to_string());
                 }
-                self.log.push(line);
+                runner_lines.push(line);
             }
             if let Some(t) = finished {
                 self.status = t;
@@ -770,12 +800,16 @@ impl Inner {
             }
             runner_done = !runner.is_running();
         }
+        for line in runner_lines {
+            self.push_line(line);
+        }
         if runner_done {
             self.runner = None;
         }
 
-        // 原生任务
+        // 原生任务（同样先收集、退出借用后再落盘）
         let mut native_done = false;
+        let mut native_lines = Vec::new();
         if let Some(native) = self.native.as_mut() {
             let mut finished: Option<String> = None;
             for line in native.poll() {
@@ -784,12 +818,15 @@ impl Inner {
                 } else if line.text.starts_with("[原生任务失败]") {
                     finished = Some("失败".to_string());
                 }
-                self.log.push(line);
+                native_lines.push(line);
             }
             if let Some(t) = finished {
                 self.status = t;
             }
             native_done = !native.is_running();
+        }
+        for line in native_lines {
+            self.push_line(line);
         }
         if native_done {
             self.native = None;
