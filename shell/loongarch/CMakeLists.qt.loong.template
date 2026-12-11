@@ -66,6 +66,11 @@ set(CMAKE_AUTOUIC OFF)  # 工程里没有 .ui 文件
 
 message(STATUS "Qt version: ${QT_VERSION} (Qt${QT_VERSION_MAJOR})")
 
+# 麒麟 V10 容器缺 Qt 的传递依赖（libpng16/harfbuzz/icu/GL），链接 Qt5Gui 时报
+# undefined reference。这些库由目标机系统提供，链接期允许 shlib 未定义符号即可；
+# 产物的 NEEDED 列表与旧版龙芯可执行文件保持一致。
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--allow-shlib-undefined")
+
 # ------------------------------------------------------------
 # 源文件
 # ------------------------------------------------------------

@@ -387,10 +387,38 @@ impl LoongBuilder {
         if !ok {
             return Err("容器内创建工作目录失败".to_string());
         }
+        // 龙芯版 OpenCV/ONNX 就位（真机编译回传到 3rd）时自动包含算法源码并同步
+        // 对应 3rd 子目录，FAPAlgo 随 SDK 一起编译；否则排除算法源码，跳过 FAPAlgo。
+        let (_, _, has_loong_ocv) = self.dx(&format!(
+            "test -f {MOUNT_ROOT}/3rd/libOpenCV460/lib/Linux/loongarch64/libopencv_world.so"
+        ))?;
+        let (algo_excludes, algo_subs): (&str, &[&str]) = if has_loong_ocv {
+            self.log("检测到龙芯版 OpenCV/ONNX → 包含算法源码（将编译 FAPAlgo）");
+            (
+                "",
+                &[
+                    "libOpenCV460/include",
+                    "libOpenCV460/lib/Linux/loongarch64",
+                    "onnxruntime-1.25.1/include",
+                    "onnxruntime-1.25.1/lib/Linux/loongarch64",
+                ],
+            )
+        } else {
+            self.log("未检测到龙芯版 OpenCV/ONNX → 排除算法源码，FAPAlgo 跳过");
+            (
+                "--exclude='./libAI/src' --exclude='./libAI/ocv46' --exclude='./libTraditional/src'",
+                &[],
+            )
+        };
         for name in ["oxiscansdk", "oxiscansdk_qt"] {
+            let excludes = if name == "oxiscansdk" {
+                format!("--exclude='./.git' --exclude='./cmake-build-*' {algo_excludes}")
+            } else {
+                "--exclude='./.git' --exclude='./cmake-build-*'".to_string()
+            };
             let script = format!(
                 "rm -rf {SRC_ROOT}/{name} && mkdir -p {SRC_ROOT}/{name} && \
-                 tar -C {MOUNT_ROOT}/{name} --exclude='./.git' --exclude='./cmake-build-*' \
+                 tar -C {MOUNT_ROOT}/{name} {excludes} \
                  -cf - . | tar -C {SRC_ROOT}/{name} -xf -"
             );
             let (_, err, ok) = self.dx(&script)?;
@@ -398,7 +426,9 @@ impl LoongBuilder {
                 return Err(format!("同步 {name} 失败：{}", err.trim()));
             }
         }
-        for sub in ["libusb-1.0.27", "libuvc0.7", "lzma"] {
+        let mut third_subs: Vec<&str> = vec!["libusb-1.0.27", "libuvc0.7", "lzma"];
+        third_subs.extend_from_slice(&algo_subs);
+        for sub in third_subs {
             let script = format!(
                 "rm -rf {SRC_ROOT}/3rd/{sub} && mkdir -p {SRC_ROOT}/3rd/{sub} && \
                  cp -a {MOUNT_ROOT}/3rd/{sub}/. {SRC_ROOT}/3rd/{sub}/"
@@ -548,15 +578,17 @@ impl LoongBuilder {
                 ));
             }
         }
-        let demo_dir = self.opts.host_qt.join("loongarch64_build");
-        let _ = std::fs::create_dir_all(&demo_dir);
-        let (_, err, ok) = self.docker(&[
-            "cp",
-            &format!("{CONTAINER}:{src_demo}"),
-            &docker_path(&demo_dir.join("GSerDemo_loongarch64")),
-        ])?;
-        if !ok {
-            return Err(format!("回传 GSerDemo 失败：{}", err.trim()));
+        // GSerDemo 别名同样回传到所有 exe 目录（含发布包）
+        for d in &exe_dirs {
+            let _ = std::fs::create_dir_all(d);
+            let (_, err, ok) = self.docker(&[
+                "cp",
+                &format!("{CONTAINER}:{src_demo}"),
+                &docker_path(&d.join("GSerDemo_loongarch64")),
+            ])?;
+            if !ok {
+                return Err(format!("回传 GSerDemo 失败：{} → {}：{}", src_demo, d.display(), err.trim()));
+            }
         }
         for d in &so_dirs {
             let _ = std::fs::create_dir_all(d);
@@ -574,6 +606,49 @@ impl LoongBuilder {
                         d.display(),
                         err.trim()
                     ));
+                }
+            }
+        }
+        // 可选：算法库 libFAPAlgo.so 及其 OpenCV/ONNX 运行期依赖（启用算法时存在；
+        // 未启用时容器里没有这些文件，自动跳过，不中断整包）。
+        let optional_so = [
+            "libFAPAlgo.so",
+            "libopencv_world.so",
+            "libopencv_world.so.4.6",
+            "libopencv_world.so.4.6.0",
+            "libonnxruntime.so",
+            "libonnxruntime.so.1",
+            "libonnxruntime.so.1.25.1",
+            "libonnxruntime_providers_shared.so",
+        ];
+        let mut present: Vec<&str> = Vec::new();
+        for f in optional_so {
+            let (_, _, ok) = self.dx(&format!("test -f {src_so}/{f}"))?;
+            if ok {
+                present.push(f);
+            }
+        }
+        if present.is_empty() {
+            self.log("算法未启用（容器内无 libFAPAlgo.so），跳过 OpenCV/ONNX 依赖回传");
+        } else {
+            self.log(&format!("算法启用：额外回传{}", present.join(" ")));
+            for d in &so_dirs {
+                let _ = std::fs::create_dir_all(d);
+                for f in &present {
+                    let target = d.join(f);
+                    let (_, err, ok) = self.docker(&[
+                        "cp",
+                        &format!("{CONTAINER}:{src_so}/{f}"),
+                        &docker_path(&target),
+                    ])?;
+                    if !ok {
+                        return Err(format!(
+                            "回传失败：{} → {}：{}",
+                            f,
+                            d.display(),
+                            err.trim()
+                        ));
+                    }
                 }
             }
         }

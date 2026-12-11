@@ -7,7 +7,7 @@
   Android SDK/NDK  $sdkPath  $ndkPath
   由 $ndkPath 派生 $toolchain（android.toolchain.cmake）
                    $llvmStrip  $readelf（llvm-strip.exe / llvm-readelf.exe）
-  WSL 容器侧       $wslGccX64  $wslGccAarch64（gcc-9.3 / aarch64 交叉编译器根）
+  WSL 容器侧       $wslGccX64  $wslGccAarch64（gcc-8.3 / aarch64 交叉编译器根）
                    $wslCmake  $wslNinja  $wslPython
   构建常量         $androidPlatform  $androidStl  $androidAbis
                    $vsGenerator  $vsArchX86  $vsArchX64

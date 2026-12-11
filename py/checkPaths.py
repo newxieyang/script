@@ -6,7 +6,7 @@
 ps、py、shell、bat 四端的十来个脚本里，版本还漂过（NDK 25.2 / 26.3 / 28.2 各写一份）。
 现在统一收敛到 config/paths.json，本工具负责防止它再退化：
 
-  1) 扫描四端脚本，报告残留的机器相关绝对路径（D:/apps/...、/opt/gcc-9.3.0、/mnt/d/... 等）
+  1) 扫描四端脚本，报告残留的机器相关绝对路径（D:/apps/...、/opt/gcc-8.3.0、/mnt/d/... 等）
   2) 校验 cmake-presets/sdk-presets.json 里的机器相关路径与 config/paths.json 一致
      （preset 要能被 CLion 独立使用，所以不能改成 $env{} 宏，只能靠本工具同步）
   3) 校验 config/paths.json 仍符合 shell 端简易解析（sed/grep）所要求的格式
@@ -40,7 +40,7 @@ SKIP_FILES = {"py/checkPaths.py"}
 PATTERNS = [
     (r"[A-Za-z]:[\\/]+apps[\\/]", "Windows 工具绝对路径（应写进 paths.json）"),
     (r"[A-Za-z]:[\\/]+git[\\/]+script(?![A-Za-z])", "仓库自身的 Windows 绝对路径（应用 $PSScriptRoot / REPO）"),
-    (r"/opt/(?:gcc-9\.3\.0|aarch64-gcc9\.3)", "WSL 编译器根（应在 paths.json 的 wsl 段）"),
+    (r"/opt/(?:gcc-[89]\.\d+\.\d+|aarch64-gcc[89]\.[\d.]+)", "WSL 编译器根（应在 paths.json 的 wsl 段）"),
     (r"/mnt/[a-z]/[^\s\"'`)]*git/script", "仓库自身的 WSL 绝对路径（应用 SCRIPT_REPO_WSL）"),
     (r"ndk[\\/]\d+\.\d+\.\d+", "NDK 具体版本路径（应由 paths.json 的 android_ndk 派生）"),
     (r"CLion\s*[\d.]+", "CLion 安装路径（应在 paths.json 的 ninja 里）"),
@@ -98,7 +98,7 @@ def expectations(cfg):
         ("android-common", "cacheVariables", "ANDROID_PLATFORM", android["platform"]),
         ("linux-common", "cacheVariables", "CMAKE_C_COMPILER", "%s/bin/gcc" % gcc_x64),
         ("linux-common", "cacheVariables", "CMAKE_CXX_COMPILER", "%s/bin/g++" % gcc_x64),
-        ("linux-aarch64-common", None, "toolchainFile", "%s/cmake/aarch64-gcc9.3.cmake" % gcc_arm),
+        ("linux-aarch64-common", None, "toolchainFile", "%s/cmake/aarch64-gcc8.3.0.cmake" % gcc_arm),
         ("linux-aarch64-common", "cacheVariables", "CMAKE_C_COMPILER",
          "%s/bin/aarch64-linux-gnu-gcc" % gcc_arm),
         ("linux-aarch64-common", "cacheVariables", "CMAKE_CXX_COMPILER",

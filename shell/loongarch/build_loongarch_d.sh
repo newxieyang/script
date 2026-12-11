@@ -269,11 +269,24 @@ sync_sources() {
     log "从只读挂载点同步源码到容器工作副本 $SRC_ROOT（容器内本地拷贝）"
     dx "mkdir -p $SRC_ROOT"
     # 用 tar 排除 .git 和 Windows 构建目录（Qt 工程这两项约占 800MB），只传构建真正需要的文件
+    # 龙芯版 OpenCV/ONNX 就位（真机编译回传到 3rd）时自动包含算法源码并同步
+    # 对应 3rd 子目录，FAPAlgo 随 SDK 一起编译；否则保持旧行为：排除算法源码
+    # （ALGO_SOURCES 为空，CMake 自动跳过 FAPAlgo 目标）。
+    local algo_excludes=""
+    local third_subs="libusb-1.0.27 libuvc0.7 lzma"
+    if dx "test -f $MOUNT_ROOT/3rd/libOpenCV460/lib/Linux/loongarch64/libopencv_world.so"; then
+        log "检测到龙芯版 OpenCV/ONNX → 包含算法源码（将编译 FAPAlgo）"
+        third_subs="$third_subs libOpenCV460/include libOpenCV460/lib/Linux/loongarch64 onnxruntime-1.25.1/include onnxruntime-1.25.1/lib/Linux/loongarch64"
+    else
+        warn "未检测到龙芯版 OpenCV/ONNX（3rd/.../loongarch64/libopencv_world.so 缺失）→ 排除算法源码，FAPAlgo 跳过"
+        algo_excludes="--exclude=./libAI/src --exclude=./libAI/ocv46 --exclude=./libTraditional/src"
+    fi
     for name in oxiscansdk oxiscansdk_qt; do
-        dx "rm -rf $SRC_ROOT/$name && mkdir -p $SRC_ROOT/$name && tar -C $MOUNT_ROOT/$name --exclude='./.git' --exclude='./cmake-build-*' -cf - . | tar -C $SRC_ROOT/$name -xf -"
+        EXCLUDES="--exclude=./.git --exclude=./cmake-build-* $algo_excludes"
+        dx "rm -rf $SRC_ROOT/$name && mkdir -p $SRC_ROOT/$name && tar -C $MOUNT_ROOT/$name $EXCLUDES -cf - . | tar -C $SRC_ROOT/$name -xf -"
     done
-    # 3rd 只拷贝构建需要的子目录（含龙芯预编译库）
-    for sub in libusb-1.0.27 libuvc0.7 lzma; do
+    # 3rd 只拷贝构建需要的子目录（含龙芯预编译库；启用算法时补 OpenCV/ONNX 龙芯库）
+    for sub in $third_subs; do
         dx "rm -rf $SRC_ROOT/3rd/$sub && mkdir -p $SRC_ROOT/3rd/$sub && cp -a $MOUNT_ROOT/3rd/$sub/. $SRC_ROOT/3rd/$sub/"
     done
     dx "ls $SRC_ROOT/oxiscansdk/CMakeLists.txt $SRC_ROOT/oxiscansdk_qt/CMakeLists.txt >/dev/null 2>&1" \
@@ -306,10 +319,12 @@ deploy_artifacts() {
         "$DOCKER" cp "$CONTAINER:$src_exe" "$(to_win "$d")/GSerQT_loongarch64" >/dev/null \
             || die "回传失败：$src_exe → $d"
     done
-    # 仓库里历史保留的 GSerDemo 别名也一并更新
-    mkdir -p "$HOST_QT/loongarch64_build"
-    "$DOCKER" cp "$CONTAINER:$src_demo" "$(to_win "$HOST_QT/loongarch64_build")/GSerDemo_loongarch64" >/dev/null \
-        || die "回传失败：$src_demo"
+    # GSerDemo 别名同样回传到所有 exe 目录（含发布包，避免包内 demo 停留在旧版）
+    for d in "${exe_dirs[@]}"; do
+        mkdir -p "$d"
+        "$DOCKER" cp "$CONTAINER:$src_demo" "$(to_win "$d")/GSerDemo_loongarch64" >/dev/null \
+            || die "回传失败：$src_demo → $d"
+    done
 
     for d in "${so_dirs[@]}"; do
         mkdir -p "$d"
@@ -318,6 +333,30 @@ deploy_artifacts() {
                 || die "回传失败：$src_so/$f → $d"
         done
     done
+
+    # 可选：算法库 libFAPAlgo.so 及其 OpenCV/ONNX 运行期依赖（启用算法时存在；
+    # 未启用时容器里没有这些文件，自动跳过，不中断整包）。
+    local optional_so=(libFAPAlgo.so
+        libopencv_world.so libopencv_world.so.4.6 libopencv_world.so.4.6.0
+        libonnxruntime.so libonnxruntime.so.1 libonnxruntime.so.1.25.1
+        libonnxruntime_providers_shared.so)
+    local present=""
+    local f2
+    for f2 in "${optional_so[@]}"; do
+        if dx "test -f $src_so/$f2"; then present="$present $f2"; fi
+    done
+    if [ -n "$present" ]; then
+        log "算法启用：额外回传$present"
+        for d in "${so_dirs[@]}"; do
+            mkdir -p "$d"
+            for f2 in $present; do
+                "$DOCKER" cp "$CONTAINER:$src_so/$f2" "$(to_win "$d")/$f2" >/dev/null \
+                    || die "回传失败：$src_so/$f2 → $d"
+            done
+        done
+    else
+        log "算法未启用（容器内无 libFAPAlgo.so），跳过 OpenCV/ONNX 依赖回传"
+    fi
 
     log "回传完成，md5（仓库 loongarch64_build）："
     (cd "$HOST_QT/loongarch64_build" && md5sum GSerQT_loongarch64 libFAP.so libusb1.0.so libuvc0.7.so)
@@ -400,6 +439,15 @@ log "预编译库已确认是 LoongArch ELF"
 # 所以把 loongarch64 库同时放到容器内 3rd 的 x64 目录（只改容器副本，不动 D 盘）。
 cp -f "$USB_SO" "$THIRD/libusb-1.0.27/lib/Linux/x64/libusb1.0.so"
 cp -f "$UVC_SO" "$THIRD/libuvc0.7/lib/Linux/x64/libuvc0.7.so"
+# OpenCV/ONNX 龙芯库同样补到 x64 目录（Arch 探测可能落回 x64，与 libusb/libuvc
+# 同样的兜底）；真机库未回传（算法未启用）时自动跳过。
+for _f in "$THIRD"/libOpenCV460/lib/Linux/loongarch64/libopencv_world.so* \
+          "$THIRD"/onnxruntime-1.25.1/lib/Linux/loongarch64/libonnxruntime*.so*; do
+    [ -f "$_f" ] || continue
+    _xd="$(dirname "$_f" | sed 's|/loongarch64/|/x64/|')"
+    mkdir -p "$_xd"
+    cp -f "$_f" "$_xd/"
+done
 
 # SDK system.cmake 的 loongarch64 映射（幂等）
 if ! grep -q 'loongarch64' "$SDK_DIR/system.cmake"; then
@@ -411,6 +459,21 @@ if ! grep -q 'loongarch64' "$SDK_DIR/system.cmake"; then
         set(Arch "loongarch64")' "$SDK_DIR/system.cmake"
 fi
 grep -q 'loongarch64' "$SDK_DIR/system.cmake" || die "system.cmake 补丁失败"
+
+# 容器副本只服务龙芯构建：把 aiVer 固定为 1.25.1。这样无论 Arch 探测落在
+# loongarch64 还是兜底 x64，ONNX 路径都指向 onnxruntime-1.25.1（真机库）。
+if ! grep -q 'set(aiVer "1.25.1")' "$SDK_DIR/system.cmake"; then
+    sed -i 's/^set(aiVer "1.12.1")/set(aiVer "1.25.1")/' "$SDK_DIR/system.cmake"
+fi
+grep -q 'set(aiVer "1.25.1")' "$SDK_DIR/system.cmake" || die "aiVer 补丁失败"
+
+# 龙芯镜像里没有龙芯版 OpenCV/ONNX，同步时已排除算法源码；
+# 把「没有算法源码就 FATAL」改成提示，让 FAP 本体正常编译（与旧龙芯产物一致）。
+if grep -q 'no sources found under' "$SDK_DIR/CMakeLists.txt"; then
+    sed -i 's/message(FATAL_ERROR "no sources found under ${PARENT_DIR}\/libAI\/src")/message(STATUS "loongarch64: FAPAlgo skipped (no OpenCV\/ONNX for loongarch)")/' "$SDK_DIR/CMakeLists.txt"
+fi
+grep -q 'no sources found under' "$SDK_DIR/CMakeLists.txt" && die "CMakeLists FATAL 补丁失败"
+
 
 # 只在内容不同时覆盖：保持时间戳稳定，避免增量构建被无谓触发。
 # 注意：麒麟精简镜像里没有 cmp / chmod --reference，改用 md5sum 比较内容。
@@ -466,13 +529,66 @@ if [ "$CLEAN" = "1" ]; then
 fi
 mkdir -p "$BUILD_ROOT" "$LIB_DEST"
 
+# QEMU loongarch64 用户态模拟下 sigaction() 恒返回 EINVAL，CMake 的编译器探测
+# / ABI 探测 / FindThreads 的 try_compile 全部跑不通。预置这些缓存变量跳过探测；
+# 编译与链接仍走容器里的 gcc/gmake（直接执行正常）。
+CMAKE_QEMU_FORCE=(
+    -DCMAKE_C_COMPILER_FORCED=1 -DCMAKE_CXX_COMPILER_FORCED=1
+    -DCMAKE_C_COMPILER_ID=GNU -DCMAKE_CXX_COMPILER_ID=GNU
+    -DCMAKE_C_COMPILER_VERSION=8.3.0 -DCMAKE_CXX_COMPILER_VERSION=8.3.0
+    -DCMAKE_C_COMPILER_ABI=ELF -DCMAKE_CXX_COMPILER_ABI=ELF
+    -DCMAKE_C_SIZEOF_DATA_PTR=8 -DCMAKE_CXX_SIZEOF_DATA_PTR=8
+    -DTHREADS_FOUND=TRUE -DCMAKE_HAVE_LIBC_PTHREAD=TRUE -DCMAKE_HAVE_PTHREAD_H=TRUE
+    -DCMAKE_USE_PTHREADS_INIT=TRUE -DCMAKE_THREAD_LIBS_INIT=-lpthread
+)
+# 特性表注入文件（CMAKE_PROJECT_INCLUDE 在 project() 后加载）
+QEMU_FEATURES_FILE="$SRC_ROOT/qemu_cxx_features.cmake"
+cat > "$QEMU_FEATURES_FILE" <<'QEMU_FEATURES_EOF'
+# QEMU loongarch64 下 CMake 的 try_compile 探测全部失效（sigaction EINVAL），
+# FORCED 模式不会加载 GNU 编译器模块，特性表为空会导致 Qt 工程 generate 失败。
+# 由 CMAKE_PROJECT_INCLUDE 在 project() 之后注入 GNU 8.3 支持的特性集。
+set(CMAKE_CXX_COMPILE_FEATURES cxx_std_98 cxx_std_11 cxx_std_14 cxx_std_17 cxx_aggregate_default_initializers cxx_alias_templates cxx_alignas cxx_alignof cxx_attribute_deprecated cxx_attributes cxx_auto_type cxx_binary_literals cxx_constexpr cxx_contextual_conversions cxx_decltype cxx_decltype_auto cxx_decltype_incomplete_return_types cxx_default_function_template_args cxx_defaulted_functions cxx_defaulted_move_initializers cxx_delegating_constructors cxx_deleted_functions cxx_digit_separators cxx_enum_forward_declarations cxx_explicit_conversions cxx_extended_friend_declarations cxx_extern_templates cxx_final cxx_func_identifier cxx_generalized_initializers cxx_generic_lambdas cxx_inheriting_constructors cxx_inline_namespaces cxx_lambda_init_captures cxx_lambdas cxx_local_type_template_args cxx_long_long_type cxx_noexcept cxx_nonstatic_member_init cxx_nullptr cxx_override cxx_range_for cxx_raw_string_literals cxx_reference_qualified_functions cxx_relaxed_constexpr cxx_return_type_deduction cxx_right_angle_brackets cxx_rvalue_references cxx_sizeof_member cxx_static_assert cxx_strong_enums cxx_template_template_parameters cxx_thread_local cxx_trailing_return_types cxx_unicode_literals cxx_uniform_initialization cxx_unrestricted_unions cxx_user_literals cxx_variadic_macros cxx_variadic_templates)
+set(CMAKE_CXX98_COMPILE_FEATURES cxx_std_98)
+set(CMAKE_CXX11_COMPILE_FEATURES cxx_std_11 cxx_alias_templates cxx_auto_type cxx_constexpr cxx_decltype cxx_deleted_functions cxx_extern_templates cxx_final cxx_lambdas cxx_noexcept cxx_nullptr cxx_override cxx_range_for cxx_raw_string_literals cxx_right_angle_brackets cxx_rvalue_references cxx_static_assert cxx_strong_enums cxx_trailing_return_types cxx_uniform_initialization cxx_variadic_templates cxx_variadic_macros)
+set(CMAKE_CXX14_COMPILE_FEATURES cxx_std_14 cxx_binary_literals cxx_decltype_auto cxx_digit_separators cxx_generic_lambdas cxx_relaxed_constexpr cxx_return_type_deduction)
+set(CMAKE_CXX17_COMPILE_FEATURES cxx_std_17)
+QEMU_FEATURES_EOF
+
+
+# QEMU loongarch64 下 cmake -E cmake_link_script 链接完成后不退出（内核信号限制）。
+# 安装包装器：该子命令直接展开 link.txt 用 shell 执行，其余参数转发给真实 cmake。
+# 幂等：已是 bash 包装器（首行 #!/bin/bash）则跳过。
+if [ ! -f /usr/bin/cmake.real ]; then
+    cp /usr/bin/cmake /usr/bin/cmake.real
+    cat > /usr/bin/cmake <<'CMAKE_WRAP_EOF'
+#!/bin/bash
+if [ "$1" = "-E" ] && [ "$2" = "cmake_link_script" ]; then
+    script=""
+    shift 2
+    for a in "$@"; do
+        case "$a" in
+            --verbose=*) ;;
+            *) [ -z "$script" ] && script="$a" ;;
+        esac
+    done
+    if [ -n "$script" ] && [ -f "$script" ]; then
+        exec /bin/bash -c "$(cat "$script")"
+    fi
+fi
+exec /usr/bin/cmake.real "$@"
+CMAKE_WRAP_EOF
+    chmod +x /usr/bin/cmake
+    log "已安装 cmake 包装器（cmake_link_script 直连规避）"
+fi
+
 log "1/3 编译 SDK: libFAP.so"
 cmake -S "$SDK_DIR" -B "$SDK_BUILD" -G "Unix Makefiles" \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DCMAKE_SYSTEM_PROCESSOR="$ARCH_TAG" \
     -DTHIRD_PARTY_DIR="$THIRD" \
-    -DEXPORT=ON -DUSE_LZMA=ON -DBUILD_STATIC_LIBS=OFF
-cmake --build "$SDK_BUILD" -- -j"$JOBS"
+    -DEXPORT=ON -DUSE_LZMA=ON -DBUILD_STATIC_LIBS=OFF \
+    "${CMAKE_QEMU_FORCE[@]}" -DCMAKE_PROJECT_INCLUDE="$QEMU_FEATURES_FILE"
+make -C "$SDK_BUILD" -j"$JOBS"
 FAP_SO="$SDK_BUILD/libFAP.so"
 [ -f "$FAP_SO" ] || die "未生成 $FAP_SO"
 
@@ -480,6 +596,15 @@ log "2/3 输出运行库到 $LIB_DEST"
 install_if_changed "$FAP_SO" "$LIB_DEST/libFAP.so"
 install_if_changed "$USB_SO" "$LIB_DEST/libusb1.0.so"
 install_if_changed "$UVC_SO" "$LIB_DEST/libuvc0.7.so"
+# 算法库及其 OpenCV/ONNX 运行期依赖一起部署（真机库就位时 FAPAlgo 产出到
+# $SDK_BUILD；未启用时这些文件不存在，自动跳过）。
+for _extra in \
+    "$SDK_BUILD/libFAPAlgo.so" \
+    "$THIRD"/libOpenCV460/lib/Linux/loongarch64/libopencv_world.so* \
+    "$THIRD"/onnxruntime-1.25.1/lib/Linux/loongarch64/libonnxruntime*.so*; do
+    [ -f "$_extra" ] || continue
+    install_if_changed "$_extra" "$LIB_DEST/$(basename "$_extra")"
+done
 for h in OXiScan_def.h OXiScan_err.h; do
     [ -f "$SDK_DIR/base/include/$h" ] && install_if_changed "$SDK_DIR/base/include/$h" "$QT_PROJ/include/$h"
 done
@@ -492,8 +617,9 @@ cmake -S "$QT_PROJ" -B "$QT_BUILD" -G "Unix Makefiles" \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DCMAKE_SYSTEM_PROCESSOR="$ARCH_TAG" \
     -DCMAKE_PREFIX_PATH="$QT_PREFIX" \
-    -DQT_DIR="$QT_PREFIX" -DQt5_DIR="$QT_PREFIX"
-cmake --build "$QT_BUILD" -- -j"$JOBS"
+    -DQT_DIR="$QT_PREFIX" -DQt5_DIR="$QT_PREFIX" \
+    "${CMAKE_QEMU_FORCE[@]}" -DCMAKE_PROJECT_INCLUDE="$QEMU_FEATURES_FILE"
+make -C "$QT_BUILD" -j"$JOBS"
 
 EXE=""
 for n in GSerQT_${ARCH_TAG} GSerDemo_${ARCH_TAG} GSerQT GSerDemo; do

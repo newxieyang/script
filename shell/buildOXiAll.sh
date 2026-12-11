@@ -86,7 +86,7 @@ fi
 AARCH64_GCC="${AARCH64_GCC_ROOT}/bin/aarch64-linux-gnu-gcc"
 AARCH64_GXX="${AARCH64_GCC_ROOT}/bin/aarch64-linux-gnu-g++"
 AARCH64_SYSROOT="$("${AARCH64_GCC}" --print-sysroot 2>/dev/null || true)"
-AARCH64_TOOLCHAIN_FILE="${AARCH64_GCC_ROOT}/cmake/aarch64-gcc9.3.cmake"
+AARCH64_TOOLCHAIN_FILE="${AARCH64_GCC_ROOT}/cmake/aarch64-gcc8.3.0.cmake"
 
 # WSL Local x64 Compiler
 LOCAL_GCC="${LOCAL_GCC_ROOT}/bin/gcc"
@@ -493,8 +493,8 @@ main()
     check_command readelf
 
     if [ ! -x "${AARCH64_GCC}" ] || [ ! -x "${AARCH64_GXX}" ]; then echo "[ERROR] AArch64 cross compiler missing"; exit 1; fi
-    if [ ! -f "${AARCH64_TOOLCHAIN_FILE}" ];then echo "[ERROR] aarch64-gcc9.3.cmake missing"; exit 1; fi
-    if [ ! -x "${LOCAL_GCC}" ] || [ ! -x "${LOCAL_GXX}" ]; then echo "[ERROR] local gcc-9.3 missing"; exit 1; fi
+    if [ ! -f "${AARCH64_TOOLCHAIN_FILE}" ];then echo "[ERROR] aarch64-gcc8.3.0.cmake missing"; exit 1; fi
+    if [ ! -x "${LOCAL_GCC}" ] || [ ! -x "${LOCAL_GXX}" ]; then echo "[ERROR] local gcc-8.3 missing"; exit 1; fi
 
     read_version
 

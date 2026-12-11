@@ -6,7 +6,7 @@
 #     source "$(dirname "${BASH_SOURCE[0]}")/env_paths.sh"
 #
 # 导出变量：
-#   LOCAL_GCC_ROOT / AARCH64_GCC_ROOT   WSL 容器内的 gcc-9.3 与 aarch64 交叉编译器根
+#   LOCAL_GCC_ROOT / AARCH64_GCC_ROOT   WSL 容器内的 gcc-8.3 与 aarch64 交叉编译器根
 #   WSL_CMAKE / WSL_NINJA               容器内的 cmake / ninja
 #   ANDROID_PLATFORM / ANDROID_STL      安卓目标平台与 STL（给回退参数用）
 #   SCRIPT_REPO_WSL / SCRIPT_PATHS_JSON 仓库根（WSL 形式）与真源文件路径

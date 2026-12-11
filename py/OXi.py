@@ -503,6 +503,49 @@ def copy_linux_build_libs(target_root, sdk_dir, version, prefix=""):
             print(f"  [警告] {arch} Linux 依赖缺失（缺 onnxruntime/opencv 运行时库，客户机可能加载失败）")
 
 
+def copy_loongarch_artifacts(qt_dir, target_root):
+    """
+    把源码树里已有的龙芯 LoongArch64 产物拷进包的 simpleLinux 对应目录（只拷不构建）。
+
+    龙芯走独立的 Docker 构建（BuildTools 的「龙芯构建」按钮），不属于 buildOXiAll.sh 的
+    x64/aarch64 构建链路；get_linux_arch_dirs / get_linux_build_dirs 也只认 aarch64/x64/arm，
+    所以打包必须显式按龙芯构建的三处落点把源码树产物刷新进包，否则包里要么缺龙芯、
+    要么停在几个月前的旧库：
+
+      <QtDir>/loongarch64_build         -> <pkg>/simpleLinux/loongarch64_build
+      <QtDir>/shared/Linux/loongarch64  -> <pkg>/simpleLinux/shared/Linux/loongarch64
+      <QtDir>/static/Linux/loongarch64  -> <pkg>/simpleLinux/static/Linux/loongarch64
+
+    不触发 Docker 构建、不改动源码树；源码树里没有龙芯产物时只警告、不中断整包。
+    对应 ps 的 Copy-LoongArchArtifacts。
+    """
+    pairs = [
+        ("loongarch64_build", os.path.join("simpleLinux", "loongarch64_build")),
+        (os.path.join("shared", "Linux", "loongarch64"),
+         os.path.join("simpleLinux", "shared", "Linux", "loongarch64")),
+        (os.path.join("static", "Linux", "loongarch64"),
+         os.path.join("simpleLinux", "static", "Linux", "loongarch64")),
+    ]
+    copied = 0
+    for rel_src, rel_dst in pairs:
+        src = os.path.join(qt_dir, rel_src)
+        dst = os.path.join(target_root, rel_dst)
+        if not os.path.isdir(src):
+            print(f"[跳过] 龙芯产物目录不存在: {src}")
+            continue
+        safe_mkdir(dst)
+        for name in sorted(os.listdir(src)):
+            p = os.path.join(src, name)
+            if os.path.isfile(p):
+                shutil.copy2(p, dst, follow_symlinks=True)
+                copied += 1
+        print(f"  [龙芯] {dst} <- {src}")
+    if copied == 0:
+        print("  [警告] 源码树里没有龙芯产物，包内将不含龙芯版（先点「龙芯构建」产出）")
+    else:
+        print(f"  [龙芯] 共 {copied} 个龙芯文件入包")
+
+
 def copy_doc(src_dir, target_root, keep_latest=False):
     """
     文档复制
@@ -633,6 +676,8 @@ def create_package(
             # demo 自带的 shared/Linux/<arch> 是旧库（只有主库 + usb/uvc），
             # 算法库 / onnx / opencv 必须从构建产物整组补齐，否则客户机加载失败
             copy_linux_build_libs(target, sdk_dir, version, config.get("prefix", ""))
+            # 龙芯走独立 Docker 构建、不在 get_linux_arch_dirs 的探测范围内，必须显式拷进包
+            copy_loongarch_artifacts(qt_dir, target)
 
     else:
         print("[跳过] copy_linux_lib=false：不拷贝 simpleLinux"

@@ -31,8 +31,8 @@
     "cmake": "cmake",
     "ninja": "ninja",
     "python": "python3",
-    "gcc_x64_root": "/opt/gcc-9.3.0",
-    "gcc_aarch64_root": "/opt/aarch64-gcc9.3"
+    "gcc_x64_root": "/opt/gcc-8.3.0",
+    "gcc_aarch64_root": "/opt/aarch64-gcc8.3.0"
   },
 
   "android": {

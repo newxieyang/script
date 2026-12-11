@@ -4,8 +4,8 @@
 # OpenCV 4.6.0 Build Script
 #
 # Build:
-#   x64    -> Local GCC 9.3
-#   ARM64  -> AArch64 GCC 9.3
+#   x64    -> Local GCC 8.3
+#   ARM64  -> AArch64 GCC 8.3
 #
 # Final package:
 #

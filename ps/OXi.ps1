@@ -533,6 +533,51 @@ function Copy-LinuxBuildLibs {
     }
 }
 
+function Copy-LoongArchArtifacts {
+    <#
+        .SYNOPSIS
+            把源码树里已有的龙芯 LoongArch64 产物拷进包的 simpleLinux 对应目录（只拷不构建）。
+        .DESCRIPTION
+            龙芯走独立的 Docker 构建（BuildTools 的「龙芯构建」按钮），不属于 buildOXiAll.sh 的
+            x64/aarch64 构建链路；Get-LinuxArchDirs / Get-LinuxBuildDirs 也只认 aarch64/x64/arm，
+            所以打包必须显式按龙芯构建的三处落点把源码树产物刷新进包，否则包里要么缺龙芯、
+            要么停在几个月前的旧库：
+
+              <QtDir>\loongarch64_build         -> <pkg>\simpleLinux\loongarch64_build
+              <QtDir>\shared\Linux\loongarch64  -> <pkg>\simpleLinux\shared\Linux\loongarch64
+              <QtDir>\static\Linux\loongarch64  -> <pkg>\simpleLinux\static\Linux\loongarch64
+
+            不触发 Docker 构建、不改动源码树；源码树里没有龙芯产物时只警告、不中断整包。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$QtDir,
+        [Parameter(Mandatory)][string]$TargetRoot
+    )
+    $pairs = @(
+        @{ Src = (Join-Path $QtDir "loongarch64_build");           Dst = (Join-Path $TargetRoot "simpleLinux\loongarch64_build") },
+        @{ Src = (Join-Path $QtDir "shared\Linux\loongarch64");    Dst = (Join-Path $TargetRoot "simpleLinux\shared\Linux\loongarch64") },
+        @{ Src = (Join-Path $QtDir "static\Linux\loongarch64");    Dst = (Join-Path $TargetRoot "simpleLinux\static\Linux\loongarch64") }
+    )
+    $copied = 0
+    foreach ($p in $pairs) {
+        if (-not (Test-Path -LiteralPath $p.Src -PathType Container)) {
+            Write-Host "  [跳过] 龙芯产物目录不存在: $($p.Src)"
+            continue
+        }
+        New-SafeDirectory $p.Dst
+        foreach ($f in @(Get-ChildItem -LiteralPath $p.Src -File -ErrorAction SilentlyContinue)) {
+            [void](Copy-FileSafe -SrcFile $f.FullName -DstDir $p.Dst)
+            $copied++
+        }
+        Write-Host "  [龙芯] $($p.Dst) <- $($p.Src)"
+    }
+    if ($copied -eq 0) {
+        Write-Host "  [警告] 源码树里没有龙芯产物，包内将不含龙芯版（先点「龙芯构建」产出）"
+    } else {
+        Write-Host "  [龙芯] 共 $copied 个龙芯文件入包"
+    }
+}
+
 function Copy-Doc {
     param(
         [Parameter(Mandatory)][string]$SrcDir,
@@ -666,6 +711,8 @@ function New-SdkPackage {
             # demo 自带的 shared/Linux/<arch> 是旧库（只有主库 + usb/uvc），
             # 算法库 / onnx / opencv 必须从构建产物整组补齐，否则客户机加载失败
             Copy-LinuxBuildLibs -TargetRoot $target -SdkDir $SdkDir -Version $version -Prefix $Config.prefix
+            # 龙芯走独立 Docker 构建、不在 Get-LinuxArchDirs 的探测范围内，必须显式拷进包
+            Copy-LoongArchArtifacts -QtDir $QtDir -TargetRoot $target
         }
     } else {
         Write-Host "[跳过] copy_linux_lib=false：不拷贝 simpleLinux（Qt 源码 + linux/ 下的预编译库）"

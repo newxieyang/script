@@ -105,17 +105,17 @@
       "binaryDir": "${sourceDir}/../build_temp/linux/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_C_COMPILER": "/opt/gcc-9.3.0/bin/gcc",
-        "CMAKE_CXX_COMPILER": "/opt/gcc-9.3.0/bin/g++",
+        "CMAKE_C_COMPILER": "/opt/gcc-8.3.0/bin/gcc",
+        "CMAKE_CXX_COMPILER": "/opt/gcc-8.3.0/bin/g++",
         "CMAKE_C_COMPILER_LAUNCHER": "ccache",
         "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
       },
-      "description": "Linux 公共段。编译器根路径固定为 WSL 容器内 /opt/gcc-9.3.0，只在 WSL 下可用（Windows 侧跑会找不到编译器）。"
+      "description": "Linux 公共段。编译器根路径固定为 WSL 容器内 /opt/gcc-8.3.0，只在 WSL 下可用（Windows 侧跑会找不到编译器）。"
     },
     {
       "name": "linux-x64-shared",
       "inherits": "linux-common",
-      "displayName": "Linux x86_64 (Ninja + gcc-9.3 + ccache) 动态库",
+      "displayName": "Linux x86_64 (Ninja + gcc-8.3 + ccache) 动态库",
       "description": "对应 shell/buildOXiAll.sh 的 Linux-x64 + shared。",
       "cacheVariables": {
         "BUILD_STATIC_LIBS": "OFF"
@@ -133,12 +133,12 @@
       "name": "linux-aarch64-common",
       "hidden": true,
       "inherits": "linux-common",
-      "toolchainFile": "/opt/aarch64-gcc9.3/cmake/aarch64-gcc9.3.cmake",
+      "toolchainFile": "/opt/aarch64-gcc8.3.0/cmake/aarch64-gcc8.3.0.cmake",
       "cacheVariables": {
-        "CMAKE_C_COMPILER": "/opt/aarch64-gcc9.3/bin/aarch64-linux-gnu-gcc",
-        "CMAKE_CXX_COMPILER": "/opt/aarch64-gcc9.3/bin/aarch64-linux-gnu-g++"
+        "CMAKE_C_COMPILER": "/opt/aarch64-gcc8.3.0/bin/aarch64-linux-gnu-gcc",
+        "CMAKE_CXX_COMPILER": "/opt/aarch64-gcc8.3.0/bin/aarch64-linux-gnu-g++"
       },
-      "description": "aarch64 交叉编译段：toolchainFile + 交叉编译器覆盖掉 linux-common 里的本地 gcc-9.3。"
+      "description": "aarch64 交叉编译段：toolchainFile + 交叉编译器覆盖掉 linux-common 里的本地 gcc-8.3。"
     },
     {
       "name": "linux-aarch64-shared",
