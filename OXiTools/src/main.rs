@@ -1,4 +1,4 @@
-//! OXi SDK Build Tools（桌面版）
+//! OXiTools（桌面版）
 //!
 //! 把 `git/oxi/script` 下的构建/打包/文档脚本包一层界面：
 //!   · 项目下拉框（读 config/sdk_config.json 的键）
@@ -38,7 +38,7 @@ fn main() -> Result<(), eframe::Error> {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("OXi SDK Build Tools")
+        .with_title("OXiTools")
         // 与 app.rs 的 LOG_DEFAULT_WIDTH / CTRL_DEFAULT_WIDTH 配套：日志 780 + 右侧控制区 500
         // = 窗口 1280。日志收缩时窗口跟着收窄，右侧始终保持 500；窗口仍可自由拉宽。
         .with_inner_size([app::DEFAULT_WINDOW_WIDTH, 840.0])
@@ -58,7 +58,7 @@ fn main() -> Result<(), eframe::Error> {
     };
 
     eframe::run_native(
-        "OXi SDK Build Tools",
+        "OXiTools",
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
     )

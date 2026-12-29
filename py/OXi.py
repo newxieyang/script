@@ -14,16 +14,18 @@
 #   include/            头文件（header_keyword 搜索 或 headers 指定）
 #   win_X86Demo/        x86 exe+dll
 #   win_X64Demo/        x64 exe+dll
-#   simpleWin/          Windows 源码
+#   simpleWin/          Windows 源码（仅 win_demo_from_qt=false 机型）
 #   simpleAndroid/      Android 源码
 #   *.apk               Android 调试包
-#   simpleLinux/        Qt Linux 源码（含 linux/ 下的预编译库，原样拷贝，不重新构建）
+#   simpleQT/           Qt 源码（win_demo_from_qt=true 机型；其它机型仍为 simpleLinux/）
+#                        含 linux/ 下的预编译库，原样拷贝，不重新构建
 #   doc/                文档
 #
 # 拷贝开关（config/sdk_config.json，为 false 表示该平台整块不进包）:
 #   copy_win_lib     ：Win 库 + simpleWin 源码 + win_X86Demo/win_X64Demo 测试案例
+#                      （win_demo_from_qt=true 时不拷 simpleWin，demo 来自 Qt 工程）
 #   copy_android_lib ：Android 库 + simpleAndroid 源码 + *.apk 测试案例
-#   copy_linux_lib   ：simpleLinux（Qt 源码 + linux/ 下的预编译库，只拷不构建）
+#   copy_linux_lib   ：Qt 源码 + 预编译库（win_demo_from_qt=true 进 simpleQT/，否则 simpleLinux/）
 #   should_package   ：是否由构建流程自动调用本脚本出包（手动直接调用时仅提示、不阻断）
 # ============================================================
 
@@ -31,6 +33,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import sys
 
@@ -251,9 +254,9 @@ def copy_win_static_libs(target_root, sdk_dir, lib_name):
         print(f"  [{arch} 静态库] {lib_name}.lib + {dll_count} 个同名 dll -> {dst}")
 
 
-def copy_qt_win_libs(target_root, sdk_dir, lib_name):
+def copy_qt_win_libs(target_root, sdk_dir, lib_name, qt_dir_name="simpleLinux"):
     """
-    刷新包内 simpleLinux\\{shared,static}\\Win\\<X64|X86> —— Linux 样例在 Windows 上编译时用的厂商库。
+    刷新包内 <QtDirName>\\{shared,static}\\Win\\<X64|X86> —— Linux 样例在 Windows 上编译时用的厂商库。
 
     *_qt 工程把这两套 Win 库 checked-in（见 oxiscansdk_qt/CMakeLists.txt：
     GSER_LIB_DIR = ${BUILD_STATIC_LIBS?static:shared}/Win|Linux/${ARCH}）：
@@ -263,9 +266,9 @@ def copy_qt_win_libs(target_root, sdk_dir, lib_name):
     会带着几个月前的库（其中 shared/Win/X86 还缺 FAP.dll，动态模式根本跑不起来）。
     对应 ps 的 Copy-QtWinLibs。
     """
-    qt_root = os.path.join(target_root, "simpleLinux")
+    qt_root = os.path.join(target_root, qt_dir_name)
     if not os.path.isdir(qt_root):
-        print("[跳过] 包内没有 simpleLinux，跳过 Win 库目录刷新")
+        print(f"[跳过] 包内没有 {qt_dir_name}，跳过 Win 库目录刷新")
         return
 
     for arch, tag in (("x64", "X64"), ("x86", "X86")):
@@ -282,7 +285,7 @@ def copy_qt_win_libs(target_root, sdk_dir, lib_name):
                 copy_file_safe(os.path.join(src, lib_name + ".dll"), sh_dst)
             else:
                 print(f"[警告] {arch} 没找到动态构建目录，"
-                      f"包内 simpleLinux/shared/Win/{tag} 仍是旧库")
+                      f"包内 {qt_dir_name}/shared/Win/{tag} 仍是旧库")
 
         # 静态那套：只有 FAP.lib（静态模式不需要 dll，也故意不放）
         st_dst = os.path.join(qt_root, "static", "Win", tag)
@@ -295,7 +298,7 @@ def copy_qt_win_libs(target_root, sdk_dir, lib_name):
                 copy_file_safe(os.path.join(src, lib_name + ".lib"), st_dst)
             else:
                 print(f"[警告] {arch} 没找到静态构建目录，"
-                      f"包内 simpleLinux/static/Win/{tag} 仍是旧库")
+                      f"包内 {qt_dir_name}/static/Win/{tag} 仍是旧库")
 
 
 def copy_android_lib(src_dir, lib_name, target_dir, headers=None, android_dir=None):
@@ -361,9 +364,9 @@ def copy_android_lib(src_dir, lib_name, target_dir, headers=None, android_dir=No
             print(f"[警告] {abi} 构建目录里没有算法库（lib*Algo*.so），包内 demo 可能加载失败: {src}")
 
 
-def copy_qt_simple_linux(qt_dir, target_root):
+def copy_qt_simple_linux(qt_dir, target_root, qt_dir_name="simpleLinux"):
     """
-    复制 Qt 工程到最终 SDK 的 simpleLinux 目录
+    复制 Qt 工程到最终 SDK 的 Qt 源码目录（simpleLinux / simpleQT）
 
     打包时排除 .git / cmake-build* 等非源码目录（见 make_pack_ignore）。
     库目录单独处理：从源码树那趟拷贝里摘出来，再交给 copy_qt_linux_libs 逐文件拷，
@@ -374,7 +377,7 @@ def copy_qt_simple_linux(qt_dir, target_root):
         print(f"[跳过] Qt 源码目录不存在: {qt_dir}")
         return
 
-    dst = os.path.join(target_root, "simpleLinux")
+    dst = os.path.join(target_root, qt_dir_name)
     if os.path.exists(dst):
         remove_dir(dst)
 
@@ -388,23 +391,23 @@ def copy_qt_simple_linux(qt_dir, target_root):
     copy_qt_linux_libs(qt_dir, dst)
 
 
-def copy_linux_build_libs(target_root, sdk_dir, version, prefix=""):
+def copy_linux_build_libs(target_root, sdk_dir, version, prefix="", qt_dir_name="simpleLinux"):
     """
-    把 SDK 的 Linux 构建产物（整组 .so：主库 + *Algo* + onnx/opencv）补进包内 simpleLinux 的架构目录。
+    把 SDK 的 Linux 构建产物（整组 .so：主库 + *Algo* + onnx/opencv）补进包内 Qt 源码目录的架构目录。
 
     *_qt 工程里 checked-in 的 shared/Linux/<arch> 是**旧库**，只有 libFAP.so + libusb/libuvc；
     算法拆成独立 .so 后必须与主库同目录（OXiAlgoLoader 从主库自身目录加载），
     所以按架构从构建产物整组拷一遍（旧的同名库被覆盖）。
     对应 ps 的 Copy-LinuxBuildLibs。
     """
-    qt_root = os.path.join(target_root, "simpleLinux")
+    qt_root = os.path.join(target_root, qt_dir_name)
     if not os.path.isdir(qt_root):
-        print("[跳过] 包内没有 simpleLinux，跳过 Linux 库同步")
+        print(f"[跳过] 包内没有 {qt_dir_name}，跳过 Linux 库同步")
         return
 
     arch_dirs = get_linux_arch_dirs(qt_root)
     if not arch_dirs:
-        print("[跳过] simpleLinux 下没有架构目录（linux\\<arch> / shared\\Linux\\<arch> / <arch>），跳过 Linux 库同步")
+        print(f"[跳过] {qt_dir_name} 下没有架构目录（linux\\<arch> / shared\\Linux\\<arch> / <arch>），跳过 Linux 库同步")
         return
 
     third_party = find_third_party_dir(sdk_dir)
@@ -503,28 +506,103 @@ def copy_linux_build_libs(target_root, sdk_dir, version, prefix=""):
             print(f"  [警告] {arch} Linux 依赖缺失（缺 onnxruntime/opencv 运行时库，客户机可能加载失败）")
 
 
-def copy_loongarch_artifacts(qt_dir, target_root):
+def trim_sdk_lib_dirs(target_root, qt_dir_name="simpleLinux"):
     """
-    把源码树里已有的龙芯 LoongArch64 产物拷进包的 simpleLinux 对应目录（只拷不构建）。
+    清理 simpleQT 内 shared/ 与 static/ 各架构目录，只保留 SDK 自有库（白名单）。
+    Copy-QtSimpleLinux 整目录复制会把 checked-in 的 Qt/X11 系统库与 demo 可执行带进包，
+    这里按前缀过滤：libFAP*/libusb*/libuvc*/libonnxruntime*/libopencv*/FAP*/onnxruntime* 保留，
+    *.bak* 与其余文件（Qt 系统库、GSerQT 可执行、qt.conf、运行.sh）删除。
+    onnxruntime 版本收敛：全平台统一 1.25.1 后 libFAPAlgo.so 的 NEEDED 是标准 SONAME
+    （libonnxruntime.so.1），符号链指向最高版本实体；老版本实体（如 .so.1.12.1）删除。
+    对应 ps 的 Trim-SdkLibDirs。须在所有库补齐（含龙芯）之后调用。
+    """
+    qt_root = os.path.join(target_root, qt_dir_name)
+    if not os.path.isdir(qt_root):
+        return
+    keep = ("libfap", "libusb", "libuvc", "libonnxruntime", "libopencv", "fap", "onnxruntime")
 
-    龙芯走独立的 Docker 构建（BuildTools 的「龙芯构建」按钮），不属于 buildOXiAll.sh 的
+    # 动态求包内版本号最高的 onnxruntime 实体并保留，删其余版本化实体（不硬编码 1.25.1）。
+    onnx_ver_re = re.compile(r"^libonnxruntime\.so\.(\d+\.\d+\.\d+)$")
+    keep_ver = None
+    for cur, _dirs, files in os.walk(qt_root):
+        for name in files:
+            m = onnx_ver_re.match(name)
+            if m:
+                vt = tuple(int(x) for x in m.group(1).split("."))
+                if keep_ver is None or vt > keep_ver:
+                    keep_ver = vt
+
+    removed = 0
+    for group in ("shared", "static"):
+        group_root = os.path.join(qt_root, group)
+        if not os.path.isdir(group_root):
+            continue
+        # 架构目录是两层：shared/Linux/x64 / static/linux/aarch64 / shared/Win/X86，
+        # 必须递归到文件层；只扫一层会命中 Linux/Win 中间目录而漏掉全部库文件。
+        for cur, _dirs, files in os.walk(group_root):
+            for name in files:
+                p = os.path.join(cur, name)
+                low = name.lower()
+                if ".bak" in low:
+                    try:
+                        os.remove(p)
+                        removed += 1
+                    except OSError:
+                        pass
+                    continue
+                # 老版本 onnxruntime 实体（非最高版本）一律删除
+                m = onnx_ver_re.match(name)
+                is_old_onnx = bool(m and keep_ver is not None and
+                                   tuple(int(x) for x in m.group(1).split(".")) < keep_ver)
+                if is_old_onnx or not any(low.startswith(k) for k in keep):
+                    try:
+                        os.remove(p)
+                        removed += 1
+                    except OSError:
+                        pass
+    if removed:
+        print(f"  [精简] 已清理 {removed} 个非 SDK 库/文件（Qt 系统库、demo、备份等）")
+
+
+def copy_uos_artifacts(qt_dir, target_root):
+    """
+    把 Qt 源码树里的 uso（UOS 整机运行包：GSerQT_x64 + 整组系统 so + 算法/模型）拷到包根，
+    与 win_X64Demo 同级（不进 simpleQT）。目录不存在时只提示、不中断。
+    对应 ps 的 Copy-UosArtifacts。
+    """
+    src = os.path.join(qt_dir, "uso")
+    dst = os.path.join(target_root, "uso")
+    if not os.path.isdir(src):
+        print(f"[跳过] UOS 运行包目录不存在: {src}")
+        return
+    if os.path.exists(dst):
+        remove_dir(dst)
+    shutil.copytree(src, dst)
+    print(f"  [UOS] {dst} <- {src}")
+
+
+def copy_loongarch_artifacts(qt_dir, target_root, qt_dir_name="simpleLinux"):
+    """
+    把源码树里已有的龙芯 LoongArch64 产物拷进包的 Qt 源码目录对应目录（只拷不构建）。
+
+    龙芯走独立的 Docker 构建（OXiTools 的「龙芯构建」按钮），不属于 buildOXiAll.sh 的
     x64/aarch64 构建链路；get_linux_arch_dirs / get_linux_build_dirs 也只认 aarch64/x64/arm，
     所以打包必须显式按龙芯构建的三处落点把源码树产物刷新进包，否则包里要么缺龙芯、
     要么停在几个月前的旧库：
 
-      <QtDir>/loongarch64_build         -> <pkg>/simpleLinux/loongarch64_build
-      <QtDir>/shared/Linux/loongarch64  -> <pkg>/simpleLinux/shared/Linux/loongarch64
-      <QtDir>/static/Linux/loongarch64  -> <pkg>/simpleLinux/static/Linux/loongarch64
+      <QtDir>/loongarch64_build         -> <pkg>/loongarch64_build               （构建产物，与 win_X64Demo 同级）
+      <QtDir>/shared/Linux/loongarch64  -> <pkg>/<QtDirName>/shared/Linux/loongarch64 （库，留在 simpleQT）
+      <QtDir>/static/Linux/loongarch64  -> <pkg>/<QtDirName>/static/Linux/loongarch64 （库，留在 simpleQT）
 
     不触发 Docker 构建、不改动源码树；源码树里没有龙芯产物时只警告、不中断整包。
     对应 ps 的 Copy-LoongArchArtifacts。
     """
     pairs = [
-        ("loongarch64_build", os.path.join("simpleLinux", "loongarch64_build")),
+        ("loongarch64_build", "loongarch64_build"),
         (os.path.join("shared", "Linux", "loongarch64"),
-         os.path.join("simpleLinux", "shared", "Linux", "loongarch64")),
+         os.path.join(qt_dir_name, "shared", "Linux", "loongarch64")),
         (os.path.join("static", "Linux", "loongarch64"),
-         os.path.join("simpleLinux", "static", "Linux", "loongarch64")),
+         os.path.join(qt_dir_name, "static", "Linux", "loongarch64")),
     ]
     copied = 0
     for rel_src, rel_dst in pairs:
@@ -634,9 +712,12 @@ def create_package(
 
     # -------------------------
     # windows  （copy_win_lib 控制：库 + simpleWin 源码 + demo 测试案例）
+    #   win_demo_from_qt=true 时整块跳过 simpleWin，与 ps/OXi.ps1 保持一致
     # -------------------------
+    win_demo_from_qt = bool(config.get("win_demo_from_qt", False))
     if config.get("copy_win_lib"):
-        if not only_app:
+        if not only_app and not win_demo_from_qt:
+            # 仅 MFC demo 机型需要 simpleWin 源码树 + 两套 Win 库。
             # ⚠️ 顺序不能反：copy_win_source_code 会先删掉目标 simpleWin 整个目录，
             # 库必须等源码树拷完再写进 simpleWin\{libx86,libx64,shared\...}
             copy_win_source_code(win_dir, target)
@@ -666,22 +747,28 @@ def create_package(
               "（库 / simpleAndroid 源码 / *.apk 测试案例）")
 
     # -------------------------
-    # Qt simpleLinux  （copy_linux_lib 控制：Qt 源码 + linux/ 预编译库，只拷不构建）
+    # Qt 源码  （copy_linux_lib 控制：Qt 源码 + linux/ 预编译库，只拷不构建）
+    #   win_demo_from_qt=true 机型整包走 Qt 布局，目录名用 simpleQT；其它机型仍为 simpleLinux
     # -------------------------
+    qt_dir_name = "simpleQT" if win_demo_from_qt else "simpleLinux"
     if config.get("copy_linux_lib"):
         if not only_app:
-            copy_qt_simple_linux(qt_dir, target)
-            # 同一份 *_qt 里的 simpleLinux/{shared,static}/Win/<arch> 也是 checked-in 旧库
-            copy_qt_win_libs(target, sdk_dir, config["lib"])
+            copy_qt_simple_linux(qt_dir, target, qt_dir_name)
+            # 同一份 *_qt 里的 <QtDir>/{shared,static}/Win/<arch> 也是 checked-in 旧库
+            copy_qt_win_libs(target, sdk_dir, config["lib"], qt_dir_name)
             # demo 自带的 shared/Linux/<arch> 是旧库（只有主库 + usb/uvc），
             # 算法库 / onnx / opencv 必须从构建产物整组补齐，否则客户机加载失败
-            copy_linux_build_libs(target, sdk_dir, version, config.get("prefix", ""))
+            copy_linux_build_libs(target, sdk_dir, version, config.get("prefix", ""), qt_dir_name)
+            # UOS 整机运行包（uso）：拷到包根，与 win_X64Demo 同级（不进 simpleQT）
+            copy_uos_artifacts(qt_dir, target)
             # 龙芯走独立 Docker 构建、不在 get_linux_arch_dirs 的探测范围内，必须显式拷进包
-            copy_loongarch_artifacts(qt_dir, target)
+            copy_loongarch_artifacts(qt_dir, target, qt_dir_name)
+            # 所有库补齐后按白名单精简：删掉整目录复制带进来的 Qt/X11 系统库、demo 可执行、备份
+            trim_sdk_lib_dirs(target, qt_dir_name)
 
     else:
-        print("[跳过] copy_linux_lib=false：不拷贝 simpleLinux"
-              "（Qt 源码 + linux/ 下的预编译库）")
+        print(f"[跳过] copy_linux_lib=false：不拷贝 Qt 源码"
+              f"（{qt_dir_name} + linux/ 下的预编译库）")
 
     # -------------------------
     # doc

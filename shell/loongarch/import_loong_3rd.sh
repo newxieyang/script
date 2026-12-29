@@ -6,7 +6,7 @@
 # 用法：bash D:/git/oxi/script/shell/loongarch/import_loong_3rd.sh <loong3rd_*.tar.gz>
 #
 # 导入布局（与 oxiscansdk/system.cmake 的路径约定一致）：
-#   D:/git/3rd/libOpenCV460/lib/Linux/loongarch64/libopencv_world.so（+版本文件）
+#   D:/git/3rd/libOpenCV460/lib/Linux/loongarch64/libopencv_world.so（单个无版本号 ELF）
 #   D:/git/3rd/onnxruntime-1.25.1/include/...
 #   D:/git/3rd/onnxruntime-1.25.1/lib/Linux/loongarch64/libonnxruntime.so（+版本文件）
 #
@@ -46,6 +46,8 @@ PY
 
 echo "== 导入到 $THIRD =="
 mkdir -p "$THIRD/libOpenCV460/lib/Linux/loongarch64" "$THIRD/onnxruntime-1.25.1"
+# 清掉旧的带版本号 OpenCV 文件（.so.4.6 / .so.4.6.0），保证目录里只留单个 libopencv_world.so
+rm -f "$THIRD/libOpenCV460/lib/Linux/loongarch64"/libopencv_world.so.*
 cp -f "$tmp"/libOpenCV460/lib/Linux/loongarch64/* "$THIRD/libOpenCV460/lib/Linux/loongarch64/"
 cp -a "$tmp"/onnxruntime-1.25.1/. "$THIRD/onnxruntime-1.25.1/"
 
@@ -54,5 +56,5 @@ echo "== 导入结果 =="
 ls -l "$THIRD/libOpenCV460/lib/Linux/loongarch64/"
 ls -l "$THIRD/onnxruntime-1.25.1/lib/Linux/loongarch64/"
 echo
-echo "完成。现在重新执行 SDKBuildTools 的“龙芯构建”：会自动检测到龙芯版"
+echo "完成。现在重新执行 OXiTools 的“龙芯构建”：会自动检测到龙芯版"
 echo "OpenCV/ONNX，编译并回传 libFAPAlgo.so（算法库）。"

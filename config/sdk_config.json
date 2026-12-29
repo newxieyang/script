@@ -107,6 +107,7 @@
         "build_android": false,
         "build_windows": false,
         "build_linux": true,
-        "should_package": true
+        "should_package": true,
+        "win_demo_from_qt": true
     }
 }

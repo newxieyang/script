@@ -96,6 +96,14 @@ $DemoAndroid = Join-Path $AndroidProjectRoot "lib$LibBaseName\src\main\cpp"
 $DemoQt = $SdkRoot + "_qt"
 $DemoWin = $SdkRoot + "_win"
 
+# win_demo_from_qt=true：Windows demo 改由 *_qt 工程产出（不再编译 *_win），
+# 结果拷进包的 win_X64Demo / win_X86Demo。默认 false，其它 SDK 行为不变。
+$WinDemoFromQt = $false
+if ($sdkConfig.PSObject.Properties["win_demo_from_qt"]) {
+    $WinDemoFromQt = [bool]$sdkConfig.win_demo_from_qt
+}
+$WinDemoSrc = if ($WinDemoFromQt) { $DemoQt } else { $DemoWin }
+
 # ============================================================
 # 3. Parse Version
 # ============================================================
@@ -313,7 +321,7 @@ if ($sdkConfig.build_windows) {
     $winLibKind = "shared"
     foreach ($arch in @("x86", "x64")) {
         $srcDir = Join-Path $outRoot "Windows\$arch\$winLibKind"
-        $dstDemo = Resolve-WinDemoLibDir -DemoWin $DemoWin -Arch $arch
+        $dstDemo = Resolve-WinDemoLibDir -DemoWin $WinDemoSrc -Arch $arch
         if (-not (Test-Path -LiteralPath $srcDir -PathType Container)) {
             Write-Host "  [SYNC] Win $arch 没有 $winLibKind 产物目录，demo 库目录保持原样: $srcDir"
             continue
@@ -335,7 +343,12 @@ if ($sdkConfig.build_windows) {
 Write-Host "`n[4.2/5] Rebuilding demo projects..."
 
 $BuildDemoScript = Join-Path $PSScriptRoot "BuildDemo.ps1"
-if ($sdkConfig.build_windows) {
+if ($WinDemoFromQt) {
+    # Qt demo：编译 oxiscansdk_qt 的 win x86/x64，不再碰 *_win（MFC demo）
+    $LASTEXITCODE = 0
+    & $BuildDemoScript -Kind win -QtWin -DemoWin $DemoQt -LibBaseName $LibBaseName
+    if ($LASTEXITCODE -ne 0) { throw "Qt Windows demo 构建失败（exit=$LASTEXITCODE），终止打包（否则会打进旧 exe）" }
+} elseif ($sdkConfig.build_windows) {
     $LASTEXITCODE = 0
     & $BuildDemoScript -Kind win -DemoWin $DemoWin -LibBaseName $LibBaseName
     if ($LASTEXITCODE -ne 0) { throw "Windows demo 构建失败（exit=$LASTEXITCODE），终止打包（否则会打进旧 exe）" }
@@ -431,7 +444,11 @@ if ($sdkConfig.build_android) {
 # ============================================================
 Write-Host "`n[4.5/5] Copying demo source code and artifacts..."
 
-if ($sdkConfig.build_windows) {
+if ($WinDemoFromQt) {
+    # Qt demo：产物已含 windeployqt 部署的全部运行库/插件，整目录（含子目录）拷进 win_X64Demo/win_X86Demo
+    # Qt 布局机型不再拷 simpleWin（MFC 源码树），Windows 源码整块不进包
+    Copy-QtWinExe -QtDir $DemoQt -TgRoot $outRoot
+} elseif ($sdkConfig.build_windows) {
     # -SdkDir：把算法库与运行时依赖一并补进 demo 目录（demo 产物里只有 exe + FAP.dll）
     Copy-WinExe -SrcDir $DemoWin -TgRoot $outRoot -SdkDir $SdkRoot
     Copy-WinSourceCode -SrcDir $DemoWin -TargetRoot $outRoot

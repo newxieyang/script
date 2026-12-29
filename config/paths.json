@@ -4,7 +4,7 @@
     "四端读取器：ps/env_paths.ps1（PowerShell）、py/utils/env_paths.py（Python）、",
     "shell/env_paths.sh（WSL bash）、bat/config.bat（cmd，间接调用 ps 那份）。",
     "本文件与同目录的这几个配置文件一起放在 config/：",
-    "  sdk_config.json     机型配置（ps/OXi.ps1、ps/buildOXiAll.ps1、py/OXi.py、BuildTools 桌面版共用一份）",
+    "  sdk_config.json     机型配置（ps/OXi.ps1、ps/buildOXiAll.ps1、py/OXi.py、OXiTools 桌面版共用一份）",
     "  opencv_config.json  OpenCV 构建配置（ps/buildOpenCVAll.ps1 → shell/opencv-wsl.sh）",
     "  api_config.json     API 用户手册生成配置（py/genSDKAPI.py、py/apiDiff.py）",
     "cmake-presets/ 仍在仓库根单独存放：它被 7 个 SDK 源仓库的 CMakePresets.json 按相对路径 include，",
@@ -24,7 +24,10 @@
     "msbuild": "D:/apps/Microsoft Visual Studio/2019/Professional/MSBuild/Current/Bin/MSBuild.exe",
     "python": "D:/apps/anaconda3/python.exe",
     "android_sdk": "D:/apps/Android/Sdk",
-    "android_ndk": "D:/apps/Android/Sdk/ndk/28.2.13676358"
+    "android_ndk": "D:/apps/Android/Sdk/ndk/28.2.13676358",
+    "qt_kit_x64": "D:/apps/Qt1/5.15.0/msvc2019_64",
+    "qt_kit_x86": "D:/apps/Qt/Qt5.14.2/5.14.2/msvc2017",
+    "vcvarsall": "D:/apps/Microsoft Visual Studio/2019/Professional/VC/Auxiliary/Build/vcvarsall.bat"
   },
 
   "wsl": {

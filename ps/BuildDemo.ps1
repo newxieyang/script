@@ -6,7 +6,10 @@
     [string]$AndroidJniDir = "",
     [string]$LibBaseName = "FAP",
     [int]$BuildJobs = 8,
-    [switch]$Clean
+    [switch]$Clean,
+    # Qt Windows demo（oxiscansdk_qt）：改用 Ninja 增量编译 cmake-build-release-vs2019_<arch>，
+    # 不再编译 *_win（MFC/CMake demo）。Qt kit 前缀来自 config/paths.json。
+    [switch]$QtWin
 )
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
@@ -137,6 +140,89 @@ function Build-WinDemo {
     return $true
 }
 
+function Invoke-VsCmd {
+    <#
+        .SYNOPSIS
+            在 VS 开发者环境（vcvarsall.bat）里执行一条命令，返回其退出码。
+            Ninja + MSVC 的 cl/link 需要 INCLUDE/LIB/PATH，普通 PowerShell 里没有，
+            必须借 cmd.exe 先 call vcvarsall.bat 再跑命令。
+    #>
+    param(
+        [Parameter(Mandatory)][ValidateSet("x86", "x64")][string]$Arch,
+        [Parameter(Mandatory)][string]$CommandLine,
+        [Parameter(Mandatory)][string]$Label
+    )
+    if (-not $vcvarsall -or -not (Test-Path -LiteralPath $vcvarsall -PathType Leaf)) {
+        throw "找不到 vcvarsall.bat: $vcvarsall（检查 config/paths.json 的 windows.vcvarsall）"
+    }
+    $vcArch = if ($Arch -eq "x64") { "x64" } else { "x86" }
+    # 路径统一用双引号包住（CLion 路径含空格），整条传给 cmd /c。
+    $bat = "call `"$vcvarsall`" $vcArch && $CommandLine"
+    Write-Host "`n------------------------------------------------------------"
+    Write-Host "$Label"
+    Write-Host "------------------------------------------------------------"
+    $LASTEXITCODE = 0
+    & cmd.exe /c $bat
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Label 失败（exit=$LASTEXITCODE）"
+    }
+}
+
+function Build-QtWinDemo {
+    <#
+        .SYNOPSIS
+            增量编译 Qt demo（*_qt）的 Windows x86 / x64，产物落在
+            cmake-build-release-vs2019_<arch>\（Ninja 单配置，exe/dll 直接在根目录）。
+    #>
+    param([string]$Arch)
+
+    $buildDir = Join-Path $DemoWin "cmake-build-release-vs2019_$Arch"
+    $kit = if ($Arch -eq "x64") { $qtKitX64 } else { $qtKitX86 }
+    $cacheFile = Join-Path $buildDir "CMakeCache.txt"
+
+    # CMake 版本必须与生成 CMakeCache 的一致，否则会触发重新 configure 并用错版本探测编译器。
+    # 缓存里记录了当时的 CMAKE_COMMAND，优先用它；取不到才回退到 paths.json 的 cmake。
+    $cmakeExe = $CmakeExe
+    $cacheText = Get-Content -LiteralPath $cacheFile -Raw -ErrorAction SilentlyContinue
+    if ($cacheText) {
+        $m = [regex]::Match($cacheText, '(?m)^CMAKE_COMMAND:INTERNAL=(.+)$')
+        if ($m.Success -and (Test-Path -LiteralPath $m.Groups[1].Value.Trim() -PathType Leaf)) {
+            $cmakeExe = $m.Groups[1].Value.Trim()
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) {
+        # 首次构建 / -Clean 后：显式 configure，生成器与已有目录保持一致（Ninja + MSVC）。
+        if (-not $kit -or -not (Test-Path -LiteralPath $kit -PathType Container)) {
+            Write-Warning "[跳过] Qt Win $Arch 缺少 Qt kit: $kit（检查 config/paths.json 的 qt_kit_<arch>）"
+            return $false
+        }
+        $cfgArgs = "-S `"$DemoWin`" -B `"$buildDir`" -G Ninja " +
+                   "-DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=`"$kit`" " +
+                   "-DBUILD_STATIC_LIBS=OFF -DCMAKE_MAKE_PROGRAM=`"$ninja`""
+        Invoke-VsCmd -Arch $Arch -CommandLine "`"$cmakeExe`" $cfgArgs" `
+            -Label "配置 Qt Demo: Windows $Arch (Ninja + MSVC, Qt kit: $kit)"
+    } else {
+        Write-Host "`n------------------------------------------------------------"
+        Write-Host "构建 Qt Demo: Windows $Arch (增量, 已有 CMakeCache)"
+        Write-Host "  构建目录: $buildDir"
+        Write-Host "------------------------------------------------------------"
+    }
+
+    Invoke-VsCmd -Arch $Arch -CommandLine "`"$cmakeExe`" --build `"$buildDir`" --config Release --parallel $BuildJobs" `
+        -Label "编译 Qt Demo: Windows $Arch"
+
+    $exe = Get-ChildItem -LiteralPath $buildDir -File -Filter "*.exe" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notlike "vc_redist*" } |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $exe) {
+        Write-Warning "[警告] Qt Win $Arch 构建目录没有找到 demo exe: $buildDir"
+        return $false
+    }
+    Write-Host "  [OK] $($exe.Name)"
+    return $true
+}
+
 function Build-AndroidDemo {
     $gradlew = Join-Path $AndroidProjectRoot "gradlew.bat"
     if (-not (Test-Path -LiteralPath $gradlew -PathType Leaf)) {
@@ -189,8 +275,15 @@ try {
     if ($Kind -in @("win", "all")) {
         if ([string]::IsNullOrWhiteSpace($DemoWin)) { throw "Kind=$Kind 时必须提供 -DemoWin" }
         Check-Directory -Path $DemoWin -Name "Windows demo 源目录"
-        foreach ($arch in $WinArchs) {
-            if (Build-WinDemo -Arch $arch) { $done++ }
+        if ($QtWin) {
+            # Qt demo：DemoWin 参数传的是 *_qt 目录
+            foreach ($arch in $WinArchs) {
+                if (Build-QtWinDemo -Arch $arch) { $done++ }
+            }
+        } else {
+            foreach ($arch in $WinArchs) {
+                if (Build-WinDemo -Arch $arch) { $done++ }
+            }
         }
     }
     if ($Kind -in @("android", "all")) {

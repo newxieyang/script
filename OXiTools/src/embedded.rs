@@ -1,5 +1,5 @@
 //! 脚本嵌入层：把构建/文档脚本在编译期用 include_str! 编进 exe，
-//! 运行时释放到 %TEMP%/BuildTools/embedded/，重建出脚本期望的目录结构。
+//! 运行时释放到 %TEMP%/OXiTools/embedded/，重建出脚本期望的目录结构。
 //!
 //! 为什么必须重建目录结构：
 //!   · PowerShell 脚本靠 `$PSScriptRoot/..` 定位 config/ 与 dot-source 同级脚本
@@ -49,7 +49,7 @@ const CFG_FILES: &[(&str, &str)] = &[
 
 /// 嵌入脚本的释放根目录。
 pub fn stage_dir() -> PathBuf {
-    std::env::temp_dir().join("BuildTools").join("embedded")
+    std::env::temp_dir().join("OXiTools").join("embedded")
 }
 
 /// 把编译期嵌入的脚本释放到临时目录，返回释放根目录。

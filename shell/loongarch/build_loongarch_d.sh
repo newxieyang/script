@@ -298,15 +298,18 @@ sync_sources() {
 # ---------------------------- 回传产物到宿主 ---------------------------------
 deploy_artifacts() {
     # 直接从容器分发到各目标目录，不落地临时目录（避免安全策略拦截 rm -rf）
+    # GSER 打包目录已正名为 simpleQT；龙芯“构建产物”回传包根 loongarch64_build
+    # （与 win_X64Demo 同级），“库”回传 simpleQT/shared|static/Linux/loongarch64。
+    # 源码树 HOST_QT 那两处始终是构建落点，保持不变。
     local exe_dirs=(
         "$HOST_QT/loongarch64_build"
-        "$PKG_DIR/simpleLinux/loongarch64_build"
+        "$PKG_DIR/loongarch64_build"
     )
     local so_dirs=(
         "$HOST_QT/loongarch64_build"
         "$HOST_QT/shared/Linux/loongarch64"
-        "$PKG_DIR/simpleLinux/loongarch64_build"
-        "$PKG_DIR/simpleLinux/shared/Linux/loongarch64"
+        "$PKG_DIR/loongarch64_build"
+        "$PKG_DIR/simpleQT/shared/Linux/loongarch64"
     )
     local src_exe="$SRC_ROOT/build-loongarch64/qt/GSerQT_loongarch64"
     local src_demo="$SRC_ROOT/build-loongarch64/qt/GSerDemo_loongarch64"

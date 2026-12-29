@@ -1,7 +1,7 @@
-//! 文件日志：把界面输出同步落盘到仓库根的 `OXi_buildTools.log`。
+//! 文件日志：把界面输出同步落盘到 exe 所在目录的 `OXiTools.log`。
 //!
 //! 轮转规则：写入前若「当前大小 + 本行大小」超过 5MB，就把当前文件另存为
-//! `OXi_buildTools_月-日-时-分.log`，再新建空的 `OXi_buildTools.log` 继续写。
+//! `OXiTools_月-日-时-分.log`，再新建空的 `OXiTools.log` 继续写。
 //! 写盘失败只回传错误、不影响界面（由调用方忽略或打印）。
 
 use crate::runner::{Line, Stream};
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 主日志文件名
-pub const LOG_NAME: &str = "OXi_buildTools.log";
+pub const LOG_NAME: &str = "OXiTools.log";
 /// 触发轮转的阈值：5MB
 pub const DEFAULT_LIMIT: u64 = 5 * 1024 * 1024;
 
@@ -80,7 +80,7 @@ impl FileLogger {
     /// 轮转目标路径；同一分钟内重复轮转时追加 `_2`、`_3` 避免覆盖。
     fn rotate_dest(&self, stamp: &str) -> PathBuf {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let stem = format!("OXi_buildTools_{stamp}");
+        let stem = format!("OXiTools_{stamp}");
         let mut dest = dir.join(format!("{stem}.log"));
         let mut n = 2;
         while dest.exists() {
@@ -171,7 +171,7 @@ mod tests {
             .filter(|p| p != logger.path())
             .collect();
         assert_eq!(archived.len(), 1, "应产生一个带时间戳的归档");
-        assert!(archived[0].file_name().unwrap().to_string_lossy().starts_with("OXi_buildTools_"));
+        assert!(archived[0].file_name().unwrap().to_string_lossy().starts_with("OXiTools_"));
         assert_eq!(fs::read(&archived[0]).unwrap(), b"0123456789");
         assert!(fs::read_to_string(logger.path()).unwrap().contains("hello"));
 

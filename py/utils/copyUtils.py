@@ -10,9 +10,9 @@ from utils.fileUtils import copy_files_by_suffix, remove_dir, safe_mkdir
 # ------------------------------------------------------------
 # 目录名约定（与 ps 一致，不要随意加版本后缀）：
 #   Windows exe/dll : win_X86Demo / win_X64Demo
-#   Windows 源码    : simpleWin
+#   Windows 源码    : simpleWin（仅 win_demo_from_qt=false 机型；Qt 布局机型不进包）
 #   Android 源码    : simpleAndroid
-#   Qt Linux 源码   : simpleLinux
+#   Qt 源码         : simpleLinux（默认）/ simpleQT（win_demo_from_qt=true 机型）
 # ------------------------------------------------------------
 
 
@@ -255,9 +255,10 @@ def get_android_runtime_deps(build_dir: str):
 
 # ------------------------------------------------------------
 # Linux 库目录（各 SDK 的 *_qt 工程约定并不统一，三套都要认）
-#   A910_qt       : simpleLinux\arm | x64              （架构目录直接在 simpleLinux 下）
-#   部分工程       : simpleLinux\linux\aarch64 | x64
-#   oxiscansdk_qt : simpleLinux\shared\Linux\aarch64 | X64（注意 X64 大写）
+#   A910_qt       : <QtDir>\arm | x64                    （架构目录直接在根下）
+#   部分工程       : <QtDir>\linux\aarch64 | x64
+#   oxiscansdk_qt : <QtDir>\shared\Linux\aarch64 | X64   （注意 X64 大写）
+#   <QtDir> = 包内 Qt 源码目录：simpleLinux 或 simpleQT（由 win_demo_from_qt 决定）
 # 判定方式 = 目录真实存在 + 子目录名能归一化成 aarch64 / x64 / arm
 # ------------------------------------------------------------
 _LINUX_ARCH_RE = (
@@ -269,7 +270,7 @@ _LINUX_ARCH_RE = (
 
 def get_linux_arch_dirs(root: str):
     """
-    在 simpleLinux（或 *_qt 源码树）下探测 {架构: 库目录}。
+    在 Qt 源码目录（simpleLinux / simpleQT，或 *_qt 源码树）下探测 {架构: 库目录}。
 
     对应 ps/copyUtils.ps1 的 Get-LinuxArchDirs；探测不到返回空 dict。
     """
@@ -625,14 +626,18 @@ def copy_qt_linux_libs(qt_dir: str, dst_dir: str) -> bool:
 #   * cmake-build* 用前缀匹配（不能写精确名）：真实目录名是
 #     cmake-build-release-vs2019_x64 / cmake-build-debug 之类
 #   * "cmake"（无横线）不在列表里 —— A910_qt/cmake 下是 toolchain-*.cmake 源码
+#   * build-linux-* 是 WSL 交叉编译构建中间目录（每个上百 MB），前缀匹配排除；库只认 shared\ / static\
+#   * uso 是 UOS 整机运行包，太大且属平台产物，从 Qt 源码树排除后单独拷到包根（见 copy_uos_artifacts）
+#   * loongarch64_build 是龙芯构建产物，同样从源码树排除、由 copy_loongarch_artifacts 拷到包根，避免冗余副本
 # ============================================================
 PACK_IGNORE_DIRS = {
     # simpleWin（Windows 源码树）
     "win": ("Release", "x64", ".vs", ".vscode", ".git", ".idea", ".workbuddy", "CMakeFiles"),
     # simpleAndroid（Android 源码树）
     "android": (".gradle", ".git", ".idea", ".workbuddy", ".cxx", ".artifacts", "build", "build-static"),
-    # simpleLinux（Qt 源码树）
-    "qt": (".git", ".idea", ".vs", ".vscode", ".workbuddy", "build", "build-static", ".cxx", "CMakeFiles"),
+    # simpleLinux / simpleQT（Qt 源码树）
+    "qt": (".git", ".idea", ".vs", ".vscode", ".workbuddy", "build", "build-static",
+           ".cxx", "CMakeFiles", "uso", "loongarch64_build"),
     # doc（文档目录）
     "doc": (".git", ".workbuddy"),
 }
@@ -652,7 +657,7 @@ def make_pack_ignore(kind: str, extra_dirs=()):
         return [
             n for n in names
             if os.path.isdir(os.path.join(src_dir, n))
-            and (n in dirs or n.startswith("cmake-build"))
+            and (n in dirs or n.startswith("cmake-build") or n.startswith("build-linux"))
         ]
 
     return _ignore

@@ -16,10 +16,14 @@
 #        onnxruntime1.25.1   默认 /data/usershare/onnxruntime1.25.1
 #   2) bash build_loong_native_3rd.sh
 #
+# OpenCV 产物只有一个不带版本号的真实 ELF：libopencv_world.so
+#   （无 .so.4.6 / .so.4.6.0，SONAME=libopencv_world.so，与 opencv-wsl.sh 口径一致）
+#
 # 可覆盖的环境变量：
 #   SRC_OCV  OpenCV 源码目录       SRC_ORT  ONNX Runtime 源码目录
 #   WORK     构建工作目录          JOBS     并行度（默认 nproc）
 #   CMAKE_TARBALL  预下载好的 cmake 源码包路径（无外网时用）
+#   ONLY_OPENCV=1  只重编 OpenCV，跳过 ONNX 编译（打包复用上次已编好的 ONNX 产物）
 #
 # 环境要求：Kylin V10 / UOS loongarch64（glibc 2.28 一致，产物可直接回传集成）；
 #           需要 gcc / g++ / make / git / curl / python3 / binutils(readelf)
@@ -114,12 +118,23 @@ ensure_cmake() {
 # 只编 SDK 算法用到的模块（core/imgproc/imgcodecs/calib3d/features2d/flann/ml），
 # 聚合成 SDK 链接所需的 libopencv_world.so；图像编解码用源码内置 3rdparty，
 # 关掉一切 GUI/视频/系统多媒体依赖，无需额外系统库。
+#
+# 产物要求：只要单个不带版本号的 libopencv_world.so（不要 .so.4.6 / .so.4.6.0），
+# 且 ELF SONAME = libopencv_world.so。这样 libFAPAlgo.so 链接时的 DT_NEEDED
+# 就是 libopencv_world.so，客户机目录里放一个文件即可运行。
+# 实现：链接阶段直接 -Wl,-soname,libopencv_world.so（BUILD_LIST 下只会产出 world
+# 一个 .so，其余模块静态合并进 world），install 后再 finalize 成单文件。
 build_opencv() {
     [ -d "$SRC_OCV" ] || die "OpenCV 源码目录不存在：$SRC_OCV（用 SRC_OCV=路径 指定）"
-    log "========== 2/3 编译 OpenCV $OPENCV_VER（裁剪 + world）=========="
+    log "========== 2/3 编译 OpenCV $OPENCV_VER（裁剪 + world，无版本号）=========="
+    # 干净重编：清掉上一次的构建/安装目录，避免残留带版本号的旧产物或缓存
+    rm -rf "$WORK/ocv-build" "$OUT_DIR/opencv-install"
+    local link_flags="-Wl,-soname,libopencv_world.so"
+    [ -n "${CMAKE_SHARED_LINKER_FLAGS:-}" ] && link_flags="$CMAKE_SHARED_LINKER_FLAGS $link_flags"
     "$CMAKE_BIN" -S "$SRC_OCV" -B "$WORK/ocv-build" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$OUT_DIR/opencv-install" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$link_flags" \
         -DBUILD_LIST=core,imgproc,imgcodecs,calib3d,features2d,flann,ml,world \
         -DBUILD_opencv_world=ON \
         -DBUILD_SHARED_LIBS=ON \
@@ -134,6 +149,65 @@ build_opencv() {
         -DWITH_PROTOBUF=OFF
     "$CMAKE_BIN" --build "$WORK/ocv-build" -j "$JOBS"
     "$CMAKE_BIN" --install "$WORK/ocv-build"
+    finalize_opencv_world "$OUT_DIR/opencv-install"
+}
+
+# 把 install 目录里的 libopencv_world.so* 收尾成唯一的真实 ELF 文件 libopencv_world.so，
+# 删除 .so.4.6 / .so.4.6.0 等版本文件与符号链接，并核验 SONAME。
+finalize_opencv_world() {
+    local target_dir="$1"
+    local lib_dir
+    if [ -d "$target_dir/lib" ]; then
+        lib_dir="$target_dir/lib"
+    elif [ -d "$target_dir/lib64" ]; then
+        lib_dir="$target_dir/lib64"
+    else
+        die "找不到 OpenCV 安装 lib 目录：$target_dir"
+    fi
+
+    log "收尾 OpenCV：$lib_dir"
+    ls -lah "$lib_dir"/libopencv_world.so* 2>/dev/null || true
+
+    # 找真实 ELF（优先带版本号的实体文件，其次已有的 libopencv_world.so）
+    local real_so="" f
+    for f in "$lib_dir"/libopencv_world.so.4.6.0 \
+             "$lib_dir"/libopencv_world.so.4.6 \
+             "$lib_dir"/libopencv_world.so; do
+        if [ -f "$f" ] && [ ! -L "$f" ] && readelf -h "$f" >/dev/null 2>&1; then
+            real_so="$f"
+            break
+        fi
+    done
+    [ -n "$real_so" ] || die "未找到真实的 libopencv_world ELF 文件：$lib_dir"
+
+    # 先复制到临时文件，再删除全部 .so*（避免 libopencv_world.so 本身是软链时被覆盖）
+    local tmp_so="${TMPDIR:-/tmp}/libopencv_world.so.$$"
+    cp -f "$real_so" "$tmp_so"
+    rm -f "$lib_dir"/libopencv_world.so "$lib_dir"/libopencv_world.so.*
+    mv -f "$tmp_so" "$lib_dir/libopencv_world.so"
+
+    # SONAME 兜底修正：链接器已设好时不需 patchelf；若仍带版本号则尝试 patchelf
+    local soname
+    soname="$(readelf -d "$lib_dir/libopencv_world.so" 2>/dev/null | awk '/SONAME/{print $NF}' | tr -d '[]')"
+    if [ -n "$soname" ] && [ "$soname" != "libopencv_world.so" ]; then
+        if command -v patchelf >/dev/null 2>&1; then
+            warn "SONAME=$soname → 用 patchelf 修正为 libopencv_world.so"
+            patchelf --set-soname libopencv_world.so "$lib_dir/libopencv_world.so" \
+                || die "patchelf 修正 SONAME 失败"
+        else
+            die "SONAME 仍为 $soname 且系统无 patchelf；请安装 patchelf 后重跑，或检查链接器参数是否生效"
+        fi
+    fi
+
+    # 校验：唯一、真实文件、非软链、ELF、SONAME 正确
+    local count
+    count="$(find "$lib_dir" -maxdepth 1 -name 'libopencv_world.so*' | wc -l)"
+    [ "$count" -eq 1 ] || die "libopencv_world.so* 应只有 1 个，实际 $count 个"
+    [ -f "$lib_dir/libopencv_world.so" ] && [ ! -L "$lib_dir/libopencv_world.so" ] \
+        || die "libopencv_world.so 不是真实文件（仍是软链接或缺失）"
+    readelf -h "$lib_dir/libopencv_world.so" >/dev/null 2>&1 || die "libopencv_world.so 不是 ELF"
+    soname="$(readelf -d "$lib_dir/libopencv_world.so" 2>/dev/null | awk '/SONAME/{print $NF}' | tr -d '[]')"
+    log "OpenCV 收尾完成：$(basename "$lib_dir/libopencv_world.so")  SONAME=${soname:-<无>}  $(du -h "$lib_dir/libopencv_world.so" | cut -f1)"
 }
 
 # ---------------------- 3/3 ONNX Runtime 1.25.1 构建 ------------------------
@@ -177,15 +251,16 @@ package() {
     mkdir -p "$pack/libOpenCV460/lib/Linux/loongarch64"
     mkdir -p "$pack/onnxruntime-$ORT_VER/lib/Linux/loongarch64"
 
-    # OpenCV：cp -L 把符号链接落成真实文件，避免 Windows 解包时符号链接失效
-    local ocv_so
-    ocv_so="$(find "$OUT_DIR/opencv-install" -name 'libopencv_world.so*' -type f 2>/dev/null | head -1)"
-    [ -n "$ocv_so" ] || die "未找到编译产物 libopencv_world.so"
-    local ocv_libdir; ocv_libdir="$(dirname "$ocv_so")"
-    local f
-    for f in "$ocv_libdir"/libopencv_world.so*; do
-        [ -e "$f" ] && cp -L "$f" "$pack/libOpenCV460/lib/Linux/loongarch64/"
-    done
+    # OpenCV：只收单个不带版本号的真实 ELF 文件 libopencv_world.so
+    # （finalize_opencv_world 已把 .so.4.6 / .so.4.6.0 与符号链接清理干净）
+    local ocv_so=""
+    [ -f "$OUT_DIR/opencv-install/lib/libopencv_world.so" ] && ocv_so="$OUT_DIR/opencv-install/lib/libopencv_world.so"
+    [ -z "$ocv_so" ] && [ -f "$OUT_DIR/opencv-install/lib64/libopencv_world.so" ] && ocv_so="$OUT_DIR/opencv-install/lib64/libopencv_world.so"
+    [ -n "$ocv_so" ] && [ ! -L "$ocv_so" ] || die "未找到收尾后的真实 libopencv_world.so"
+    cp -f "$ocv_so" "$pack/libOpenCV460/lib/Linux/loongarch64/libopencv_world.so"
+    local ocv_count
+    ocv_count="$(find "$pack/libOpenCV460/lib/Linux/loongarch64" -maxdepth 1 -name 'libopencv_world.so*' | wc -l)"
+    [ "$ocv_count" -eq 1 ] || die "打包目录内 libopencv_world.so* 应只有 1 个，实际 $ocv_count 个"
 
     # ONNX Runtime：先找 install 目录，找不到退回 build 目录
     local ort_real
@@ -198,7 +273,7 @@ package() {
     done
 
     # ONNX 1.25.1 头文件（SDK 算法代码用 1.25.1 头编译）
-    cp -a "$SRC_ORT/include" "$pack/onnxruntime-$ORT_VER/include"
+    [ -d "$SRC_ORT/include" ] && cp -a "$SRC_ORT/include" "$pack/onnxruntime-$ORT_VER/include"
 
     # 架构校验：必须都是 LoongArch
     log "校验 ELF 架构："
@@ -221,7 +296,7 @@ package() {
     echo "  1) 把 $tgz 拷回 Windows（U盘/scp 均可）"
     echo "  2) Windows Git Bash 执行："
     echo "       bash D:/git/oxi/script/shell/loongarch/import_loong_3rd.sh <tar.gz路径>"
-    echo "  3) 重新执行 SDKBuildTools 的“龙芯构建”：会自动检测到龙芯版"
+    echo "  3) 重新执行 OXiTools 的“龙芯构建”：会自动检测到龙芯版"
     echo "     OpenCV/ONNX，编译并回传 libFAPAlgo.so（算法库）"
     echo "==================================================================="
 }
@@ -230,10 +305,15 @@ main() {
     check_env
     # 全程日志（含各步骤输出）
     exec > >(tee -a "$LOG") 2>&1
-    log "真机第三方库构建开始：$(date '+%F %T')"
+    log "真机第三方库构建开始：$(date '+%F %T')  仅重编 OpenCV=${ONLY_OPENCV:-0}"
     ensure_cmake
     build_opencv
-    build_onnxruntime
+    if [ "${ONLY_OPENCV:-0}" = "1" ]; then
+        # 只重编 OpenCV：跳过 ONNX 编译，但打包仍需已有 ONNX 产物（上次全量编译留下的）
+        log "ONLY_OPENCV=1 → 跳过 ONNX 编译，打包复用已有 ONNX 产物"
+    else
+        build_onnxruntime
+    fi
     package
     log "全部完成：$(date '+%F %T')"
 }

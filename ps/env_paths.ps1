@@ -64,6 +64,10 @@ $msbuild = $WinCfg.msbuild
 $python = $WinCfg.python
 $sdkPath = $WinCfg.android_sdk
 $ndkPath = $WinCfg.android_ndk
+# Qt Windows demo（oxiscansdk_qt）的 kit 前缀，按架构分别配置；换机器只改 paths.json
+$qtKitX64 = $WinCfg.qt_kit_x64
+$qtKitX86 = $WinCfg.qt_kit_x86
+$vcvarsall = $WinCfg.vcvarsall
 
 # 由 NDK 根派生：换 NDK 版本只改 config/paths.json 的 android_ndk，这里自动跟随
 $toolchain = "$ndkPath/build/cmake/android.toolchain.cmake"

@@ -223,7 +223,7 @@ cmake-build-debug/
 
 .history
 __pycache__/
-BuildTools/target/
+OXiTools/target/
 .workbuddy
 /.workbuddy/memory/2026-09-22.md
 /.workbuddy/memory/MEMORY.md

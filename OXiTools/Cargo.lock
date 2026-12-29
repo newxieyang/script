@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "BuildTools"
+name = "OXiTools"
 version = "0.1.0"
 dependencies = [
  "eframe",

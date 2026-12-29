@@ -11,9 +11,9 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 # ------------------------------------------------------------
 # 目录名约定（与 py 一致，不要随意加版本后缀）：
 #   Windows exe/dll : win_X86Demo / win_X64Demo
-#   Windows 源码    : simpleWin
+#   Windows 源码    : simpleWin（仅 win_demo_from_qt=false 机型；Qt 布局机型不进包）
 #   Android 源码    : simpleAndroid
-#   Qt Linux 源码   : simpleLinux
+#   Qt 源码         : simpleLinux（默认）/ simpleQT（win_demo_from_qt=true 机型）
 # ------------------------------------------------------------
 
 # ------------------------------------------------------------
@@ -46,15 +46,21 @@ function Copy-FileSafe {
 #     * cmake-build* 只能用通配：真实目录名是 cmake-build-release-vs2019_x64 之类，
 #       写精确名（cmake-build-release）根本匹配不上
 #     * "cmake"（无横线）不在列表里 —— A910_qt\cmake 下是 toolchain-*.cmake 源码
+#     * build-linux-* 是 WSL 交叉编译的构建中间目录（含 .ninja_log/CMakeFiles/编译出的旧 exe+so，
+#       每个上百 MB）；库只认 shared\ / static\，构建目录一律排除（对应 py 的 startswith("build-linux")）
+#     * uso 是 UOS 整机运行包（GSerQT_x64 + 整组系统 so），太大且属平台产物，
+#       打包时从 simpleQT 排除、由 Copy-UosArtifacts 单独拷到包根（与 win_X64Demo 同级）
+#     * loongarch64_build 是龙芯构建产物，同样从 simpleQT 排除、由 Copy-LoongArchArtifacts 拷到包根，
+#       避免源码树那趟整目录复制在 simpleQT 里留一份冗余副本（库仍在 simpleQT\shared|static\Linux\loongarch64）
 # ------------------------------------------------------------
 function Get-PackIgnoreDirs {
     <#
         .SYNOPSIS
             按用途取"打包时要排除的子目录名"列表。
         .PARAMETER Kind
-            win     : simpleWin（Windows 源码树）
+            win     : simpleWin（Windows 源码树，仅 MFC demo 机型）
             android : simpleAndroid（Android 源码树）
-            qt      : simpleLinux（Qt 源码树）
+            qt      : Qt 源码树（simpleLinux 或 simpleQT，排除规则与目录名无关）
             doc     : doc（文档目录）
         .OUTPUTS
             [string[]] 目录名列表；bare 名（如 .workbuddy）匹配任意层级，带 * 的按通配匹配
@@ -63,7 +69,7 @@ function Get-PackIgnoreDirs {
     switch ($Kind) {
         "win" { @("Release", "x64", ".vs", ".vscode", ".git", ".idea", ".workbuddy", "CMakeFiles", "cmake-build*") }
         "android" { @(".gradle", ".git", ".idea", ".workbuddy", ".cxx", ".artifacts", "build", "build-static", "cmake-build*") }
-        "qt" { @(".git", ".idea", ".vs", ".vscode", ".workbuddy", "build", "build-static", ".cxx", "CMakeFiles", "cmake-build*") }
+        "qt" { @(".git", ".idea", ".vs", ".vscode", ".workbuddy", "build", "build-static", "build-linux-*", "uso", "loongarch64_build", ".cxx", "CMakeFiles", "cmake-build*") }
         "doc" { @(".git", ".workbuddy") }
     }
 }
@@ -114,17 +120,24 @@ function Resolve-WinDemoDir {
 function Resolve-WinDemoLibDir {
     <#
         .SYNOPSIS
-            Windows demo 的库目录 —— 两种 demo 形态约定不同（BuildDemo.ps1 与 Sync 都用它）：
+            Windows demo 的库目录 —— 三种 demo 形态约定不同（BuildDemo.ps1 与 Sync 都用它）：
+              * Qt demo（oxiscansdk_qt，win_demo_from_qt=true）
+                    库放 shared\Win\X64 | shared\Win\X86；CMakeLists 按指针宽度自己选目录
               * CMake demo（A910_win / oxiscansdk_win）
                     库放 shared\lib<arch>，demo 恒以 BUILD_STATIC_LIBS=OFF 动态链接
               * VS demo（MIAXIS_win / Thales_win / huantian_win）
                     vcxproj 的 AdditionalLibraryDirectories 写死 .\lib<arch>，库就在工程根
-            判据是 demo 根下有没有 CMakeLists.txt（VS 工程没有）。
+            判据按优先级：先认 Qt 的 shared\Win\X64|X86，再按 CMakeLists.txt 分 CMake / VS。
     #>
     param(
         [Parameter(Mandatory)][string]$DemoWin,
         [Parameter(Mandatory)][ValidateSet("x86", "x64")][string]$Arch
     )
+    $qtArch = if ($Arch -eq "x64") { "X64" } else { "X86" }
+    $qtDir = Join-Path $DemoWin "shared\Win\$qtArch"
+    if (Test-Path -LiteralPath $qtDir -PathType Container) {
+        return $qtDir
+    }
     if (Test-Path -LiteralPath (Join-Path $DemoWin "CMakeLists.txt") -PathType Leaf) {
         return (Join-Path $DemoWin "shared\lib$Arch")
     }
@@ -331,15 +344,16 @@ function Copy-LibFiles {
 
 # ------------------------------------------------------------
 # Linux 库目录（各 SDK 的 *_qt 工程约定并不统一，三套都要认）
-#   A910_qt       : simpleLinux\arm | x64              （架构目录直接在 simpleLinux 下）
-#   部分工程       : simpleLinux\linux\aarch64 | x64
-#   oxiscansdk_qt : simpleLinux\shared\Linux\aarch64 | X64（注意 X64 大写）
+#   A910_qt       : <QtDir>\arm | x64                    （架构目录直接在根下）
+#   部分工程       : <QtDir>\linux\aarch64 | x64
+#   oxiscansdk_qt : <QtDir>\shared\Linux\aarch64 | X64   （注意 X64 大写）
+#   <QtDir> = 包内 Qt 源码目录：simpleLinux 或 simpleQT（由 win_demo_from_qt 决定）
 # 判定方式 = 目录真实存在 + 子目录名能归一化成 aarch64 / x64 / arm
 # ------------------------------------------------------------
 function Get-LinuxArchDirs {
     <#
         .SYNOPSIS
-            在 simpleLinux（或 *_qt 源码树）下探测"架构 → 库目录"映射。
+            在 Qt 源码目录（simpleLinux / simpleQT，或 *_qt 源码树）下探测"架构 → 库目录"映射。
         .OUTPUTS
             [hashtable] @{ aarch64 = <目录>; x64 = <目录>; arm = <目录> }，探测不到时为空表
     #>
@@ -691,6 +705,76 @@ function Copy-WinExe {
     }
 }
 
+# ------------------------------------------------------------
+# Qt demo 的 Windows 产物（oxiscansdk_qt，win_demo_from_qt=true）
+#   与 MFC/CMake demo 的差异：
+#     * 构建目录 cmake-build-release-vs2019_<arch>（Ninja 单配置），exe/dll 直接在根目录，
+#       没有 \Release 子目录 —— Resolve-WinDemoDir 的候选目录找不到，必须单独解析。
+#     * windeployqt + OXI_DEPLOY_RUNTIME_LIBS 会把 Qt 插件放到 platforms/ imageformats/
+#       等子目录，拷贝时必须保留相对路径，平铺会让 exe 起不来（缺 qwindows.dll）。
+# ------------------------------------------------------------
+function Resolve-QtWinBuildDir {
+    param(
+        [Parameter(Mandatory)][string]$QtDir,
+        [Parameter(Mandatory)][ValidateSet("x86", "x64")][string]$Arch
+    )
+    $dir = Join-Path $QtDir "cmake-build-release-vs2019_$Arch"
+    if (Test-Path -LiteralPath (Join-Path $dir "CMakeCache.txt") -PathType Leaf) {
+        return $dir
+    }
+    return $null
+}
+
+function Copy-QtWinExe {
+    param(
+        [Parameter(Mandatory)][string]$QtDir,
+        [Parameter(Mandatory)][string]$TgRoot
+    )
+    # 构建中间产物不进包（里面偶尔也有 .exe / .dll）
+    $skipDirs = @("CMakeFiles", "GSerQT_autogen", "Testing", ".cmake", ".git", ".workbuddy")
+    foreach ($arch in @("x86", "x64")) {
+        $src = Resolve-QtWinBuildDir -QtDir $QtDir -Arch $arch
+        $dst = Join-Path $TgRoot $(if ($arch -eq "x64") { "win_X64Demo" } else { "win_X86Demo" })
+        if (-not $src) {
+            Write-Host "[跳过] $arch 未找到 Qt Win 构建目录（$(Join-Path $QtDir "cmake-build-release-vs2019_$Arch")）"
+            continue
+        }
+        Write-Host "[$arch Qt 产物目录] $src"
+
+        # 主 exe 按 mtime 取最新的一个；vc_redist 是安装器，不是 demo 本体，不参与"旧 exe"判定。
+        $mainExes = @(Get-ChildItem -LiteralPath $src -File -Filter "*.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike "vc_redist*" })
+        $staleExes = @()
+        if ($mainExes.Count -gt 1) {
+            $newest = $mainExes | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $staleExes = @($mainExes | Where-Object { $_.Name -ne $newest.Name } | ForEach-Object { $_.Name })
+            if ($staleExes.Count -gt 0) { Write-Host "  [$arch] 排除旧 exe: $($staleExes -join ', ')" }
+        }
+
+        if (Test-Path -LiteralPath $dst) { Remove-DirectorySafe $dst }
+        New-SafeDirectory $dst
+
+        # 保留相对目录结构（platforms/qwindows.dll、imageformats/qjpeg.dll 等必须带子目录）
+        $n = 0
+        foreach ($f in @(Get-ChildItem -LiteralPath $src -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+            if ($f.Extension -notin @(".exe", ".dll")) { continue }
+            if ($staleExes -contains $f.Name) { continue }
+            $inSkip = $false
+            foreach ($seg in $f.FullName.Substring($src.Length).Split('\')) {
+                if ($skipDirs -contains $seg) { $inSkip = $true; break }
+            }
+            if ($inSkip) { continue }
+            $rel = $f.FullName.Substring($src.Length).TrimStart('\')
+            $target = Join-Path $dst $rel
+            $parent = Split-Path -Path $target -Parent
+            if ($parent -and $parent -ne $dst) { New-SafeDirectory $parent }
+            Copy-Item -LiteralPath $f.FullName -Destination $target -Force
+            $n++
+        }
+        Write-Host "  [$arch] Qt demo $n 个文件（含子目录）-> $dst"
+    }
+}
+
 function Copy-AndroidApk {
     param(
         [Parameter(Mandatory)][string]$SrcDir,
@@ -701,6 +785,11 @@ function Copy-AndroidApk {
 }
 
 function Copy-WinSourceCode {
+    <#
+        .SYNOPSIS
+            拷 *_win 的 MFC 源码树进包内 simpleWin。仅 win_demo_from_qt=false 机型调用；
+            Qt 布局机型（GSER）整块跳过，包里没有 simpleWin 目录。
+    #>
     param(
         [Parameter(Mandatory)][string]$SrcDir,
         [Parameter(Mandatory)][string]$TargetRoot

@@ -220,7 +220,7 @@ mod tests {
     /// 否则每次「保存配置」都会把 config/sdk_config.json 变成整文件 diff。
     #[test]
     fn save_keeps_repo_format() {
-        let dir = std::env::temp_dir().join("BuildTools_test");
+        let dir = std::env::temp_dir().join("OXiTools_test");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("fmt_probe.json");
         std::fs::write(&p, b"{\r\n    \"A\": {\r\n        \"copy_win_lib\": true\r\n    }\r\n}\r\n")

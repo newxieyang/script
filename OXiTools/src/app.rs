@@ -376,7 +376,7 @@ impl Reporter {
 /// 返回 (报告行, 是否全部通过)。
 fn selftest_lines() -> (Vec<String>, bool) {
     let mut r = Reporter::new();
-    r.line("== BuildTools 自检 ==".to_string());
+    r.line("== OXiTools 自检 ==".to_string());
 
     let layout = match Layout::discover() {
         Ok(l) => l,
@@ -659,7 +659,7 @@ struct Inner {
     working: Vec<Flags>,
     saved: Vec<Flags>,
     log: Vec<Line>,
-    /// 文件日志：界面每写一行就同步落盘到仓库根的 OXi_buildTools.log
+    /// 文件日志：界面每写一行就同步落盘到 exe 所在目录的 OXiTools.log
     file_logger: FileLogger,
     runner: Option<Runner>,
     /// Rust 原生任务（WiFi / 龙芯构建），与子进程 runner 互斥
@@ -1699,7 +1699,7 @@ set(FAP_VERSION "${FAP_VERSION_MAJOR}.${FAP_VERSION_MINOR}.${FAP_VERSION_PATCH}.
     /// 集成：本机存在 version.cmake 的项目都能按 `sdk_dir/version.cmake` 读到版本号
     #[test]
     fn read_version_from_configured_projects() {
-        let layout = Layout::discover().expect("仓库定位失败：请在 BuildTools 目录下运行测试");
+        let layout = Layout::discover().expect("仓库定位失败：请在 OXiTools 目录下运行测试");
         let store = ConfigStore::load(&layout.sdk_config()).expect("读取 sdk_config.json 失败");
         for key in store.keys() {
             let sdk_dir = store.field_of(key, "sdk_dir");
@@ -1741,7 +1741,7 @@ set(FAP_VERSION "${FAP_VERSION_MAJOR}.${FAP_VERSION_MINOR}.${FAP_VERSION_PATCH}.
     /// 断言：两张卡片上下堆叠、左边界对齐（不是左右并排）
     #[test]
     fn cards_stacked_vertically() {
-        let mut inner = Inner::try_new().expect("仓库定位失败：请在 BuildTools 目录下运行测试");
+        let mut inner = Inner::try_new().expect("仓库定位失败：请在 OXiTools 目录下运行测试");
         for size in [
             egui::vec2(DEFAULT_WINDOW_WIDTH, 840.0),
             egui::vec2(1360.0, 840.0),
@@ -1768,7 +1768,7 @@ set(FAP_VERSION "${FAP_VERSION_MAJOR}.${FAP_VERSION_MINOR}.${FAP_VERSION_PATCH}.
     /// 窗口总宽 = 两者之和（1280），多出来的宽度没有回流到右侧。
     #[test]
     fn default_window_wide_log_narrow_controls() {
-        let mut inner = Inner::try_new().expect("仓库定位失败：请在 BuildTools 目录下运行测试");
+        let mut inner = Inner::try_new().expect("仓库定位失败：请在 OXiTools 目录下运行测试");
         let (log, ctrl) =
             panels_after_frames(&mut inner, egui::vec2(DEFAULT_WINDOW_WIDTH, 840.0));
         assert!(
@@ -1788,7 +1788,7 @@ set(FAP_VERSION "${FAP_VERSION_MAJOR}.${FAP_VERSION_MINOR}.${FAP_VERSION_PATCH}.
     /// 断言：日志栏在左、控制区在右，左右相邻而不是上下堆叠
     #[test]
     fn log_left_controls_right_not_stacked() {
-        let mut inner = Inner::try_new().expect("仓库定位失败：请在 BuildTools 目录下运行测试");
+        let mut inner = Inner::try_new().expect("仓库定位失败：请在 OXiTools 目录下运行测试");
         for size in [
             egui::vec2(DEFAULT_WINDOW_WIDTH, 840.0),
             egui::vec2(1360.0, 840.0),
@@ -1811,7 +1811,7 @@ set(FAP_VERSION "${FAP_VERSION_MAJOR}.${FAP_VERSION_MINOR}.${FAP_VERSION_PATCH}.
     /// 路径信息上方且紧邻（不再横跨整个窗口）。
     #[test]
     fn no_top_bar_combo_above_path_info() {
-        let mut inner = Inner::try_new().expect("仓库定位失败：请在 BuildTools 目录下运行测试");
+        let mut inner = Inner::try_new().expect("仓库定位失败：请在 OXiTools 目录下运行测试");
         let (log, ctrl) =
             panels_after_frames(&mut inner, egui::vec2(DEFAULT_WINDOW_WIDTH, 840.0));
         assert!(

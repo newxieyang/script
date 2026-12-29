@@ -446,7 +446,7 @@ impl LoongBuilder {
         }
 
         // 模板来自编译期嵌入：写到临时文件，再 docker cp 进容器
-        let tmp = std::env::temp_dir().join("BuildTools").join("CMakeLists.qt.loong.template");
+        let tmp = std::env::temp_dir().join("OXiTools").join("CMakeLists.qt.loong.template");
         if let Some(parent) = tmp.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -549,13 +549,15 @@ impl LoongBuilder {
         self.log("从容器分发产物到宿主目录");
         let exe_dirs = [
             self.opts.host_qt.join("loongarch64_build"),
-            self.opts.pkg_dir.join("simpleLinux/loongarch64_build"),
+            // GSER 打包目录已正名为 simpleQT（win_demo_from_qt=true）；龙芯“构建产物”
+            // 回传包根 loongarch64_build（与 win_X64Demo 同级），不是 simpleQT 里。
+            self.opts.pkg_dir.join("loongarch64_build"),
         ];
         let so_dirs = [
             self.opts.host_qt.join("loongarch64_build"),
             self.opts.host_qt.join("shared/Linux/loongarch64"),
-            self.opts.pkg_dir.join("simpleLinux/loongarch64_build"),
-            self.opts.pkg_dir.join("simpleLinux/shared/Linux/loongarch64"),
+            self.opts.pkg_dir.join("loongarch64_build"),
+            self.opts.pkg_dir.join("simpleQT/shared/Linux/loongarch64"),
         ];
         let src_exe = format!("{SRC_ROOT}/build-loongarch64/qt/GSerQT_loongarch64");
         let src_demo = format!("{SRC_ROOT}/build-loongarch64/qt/GSerDemo_loongarch64");

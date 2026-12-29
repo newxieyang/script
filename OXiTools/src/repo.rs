@@ -1,7 +1,7 @@
 //! 仓库布局定位：找到 `git/oxi/script` 根（含 `config/paths.json` 与 `config/sdk_config.json`），
 //! 并给出各处脚本 / 配置的绝对路径。
 //!
-//! 之所以不写死路径：exe 可能被 `cargo run` 启动（cwd = BuildTools/）、
+//! 之所以不写死路径：exe 可能被 `cargo run` 启动（cwd = OXiTools/）、
 //! 也可能被双击（cwd = exe 所在目录），还可能被复制到别处运行。
 
 use std::path::{Path, PathBuf};
@@ -104,7 +104,7 @@ impl Layout {
     /// 运行期生成的临时配置（把界面上的勾选覆盖写进项目配置后交给 ps 脚本）。
     pub fn runtime_config_path(&self) -> PathBuf {
         std::env::temp_dir()
-            .join("BuildTools")
+            .join("OXiTools")
             .join("sdk_config.gui.json")
     }
 }

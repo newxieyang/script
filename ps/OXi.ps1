@@ -20,18 +20,20 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 #   include/            头文件（header_keyword 搜索 或 headers 指定）
 #   win_X86Demo/        x86 exe+dll
 #   win_X64Demo/        x64 exe+dll
-#   simpleWin/          Windows 源码
+#   simpleWin/          Windows 源码（仅 win_demo_from_qt=false 的机型）
 #   simpleAndroid/      Android 源码
 #   *.apk               Android 调试包
-#   simpleLinux/        Qt Linux 源码（含 linux/ 下的预编译库，原样拷贝，不重新构建）
+#   simpleQT/           Qt 源码（win_demo_from_qt=true 机型；其它机型仍为 simpleLinux/）
+#                        含 linux/ 下的预编译库，原样拷贝，不重新构建
 #                        打包时排除 .git / .workbuddy / cmake-build* / build / .idea
 #                        等非源码目录（规则见 copyUtils.ps1 的 Get-PackIgnoreDirs）
 #   doc/                文档（打包时同样排除 .workbuddy / .git）
 #
 # 拷贝开关（config/sdk_config.json，为 false 表示该平台整块不进包）:
 #   copy_win_lib     ：Win 库(Copy-WinLib) + simpleWin 源码 + win_X86Demo/win_X64Demo 测试案例
+#                      （win_demo_from_qt=true 时不拷 simpleWin，demo 来自 Qt 工程）
 #   copy_android_lib ：Android 库 + simpleAndroid 源码 + *.apk 测试案例
-#   copy_linux_lib   ：simpleLinux（Qt 源码 + linux/ 下的预编译库，只拷不构建）
+#   copy_linux_lib   ：Qt 源码 + 预编译库（win_demo_from_qt=true 进 simpleQT/，否则 simpleLinux/）
 #   should_package   ：是否由 buildOXiAll.ps1 自动调用本脚本出包（手动直接调用本脚本时仅提示、不阻断）
 # ============================================================
 
@@ -192,7 +194,7 @@ function Copy-WinStaticLibs {
 function Copy-QtWinLibs {
     <#
         .SYNOPSIS
-            刷新包内 simpleLinux\{shared,static}\Win\<X64|X86> —— Linux 样例在 Windows 上编译时用的厂商库。
+            刷新包内 <QtDirName>\{shared,static}\Win\<X64|X86> —— Linux 样例在 Windows 上编译时用的厂商库。
         .DESCRIPTION
             *_qt 工程把这两套 Win 库 checked-in（见 oxiscansdk_qt/CMakeLists.txt：
             GSER_LIB_DIR = ${BUILD_STATIC_LIBS?static:shared}/Win|Linux/${ARCH}）：
@@ -204,11 +206,12 @@ function Copy-QtWinLibs {
     param(
         [Parameter(Mandatory)][string]$TargetRoot,
         [Parameter(Mandatory)][string]$SdkDir,
-        [Parameter(Mandatory)][string]$LibName
+        [Parameter(Mandatory)][string]$LibName,
+        [string]$QtDirName = "simpleLinux"
     )
-    $qtRoot = Join-Path $TargetRoot "simpleLinux"
+    $qtRoot = Join-Path $TargetRoot $QtDirName
     if (-not (Test-Path -LiteralPath $qtRoot -PathType Container)) {
-        Write-Host "[跳过] 包内没有 simpleLinux，跳过 Win 库目录刷新"
+        Write-Host "[跳过] 包内没有 $QtDirName，跳过 Win 库目录刷新"
         return
     }
 
@@ -225,7 +228,7 @@ function Copy-QtWinLibs {
                 [void](Copy-FileSafe -SrcFile (Join-Path $hit.SrcDir "$LibName.lib") -DstDir $shDst)
                 [void](Copy-FileSafe -SrcFile (Join-Path $hit.SrcDir "$LibName.dll") -DstDir $shDst)
             } else {
-                Write-Host "[警告] $arch 没找到动态构建目录，包内 simpleLinux\shared\Win\$tag 仍是旧库"
+                Write-Host "[警告] $arch 没找到动态构建目录，包内 $QtDirName\shared\Win\$tag 仍是旧库"
             }
         }
 
@@ -237,7 +240,7 @@ function Copy-QtWinLibs {
             if ($hit) {
                 [void](Copy-FileSafe -SrcFile (Join-Path $hit.SrcDir "$LibName.lib") -DstDir $stDst)
             } else {
-                Write-Host "[警告] $arch 没找到静态构建目录，包内 simpleLinux\static\Win\$tag 仍是旧库"
+                Write-Host "[警告] $arch 没找到静态构建目录，包内 $QtDirName\static\Win\$tag 仍是旧库"
             }
         }
     }
@@ -335,7 +338,7 @@ function Find-QtLinuxLibDir {
 function Copy-QtLinuxLibs {
     <#
         .SYNOPSIS
-            把 <QtDir>\linux 下的预编译库整份拷进 simpleLinux\<原名>。**只拷贝，不做任何构建。**
+            把 <QtDir>\linux 下的预编译库整份拷进 <DstDir>\<原名>。**只拷贝，不做任何构建。**
             该目录是源码树之外的预编译产物（按架构分子目录，如 aarch64/x64/arm）；
             由于 WSL 下建的 .so 多为符号链接，robocopy 容易拷成 0 字节，
             这里按文件逐个拷：Copy-Item 会跟随链接取到真实内容，并保留子目录结构。
@@ -387,15 +390,16 @@ function Copy-QtLinuxLibs {
 function Copy-QtSimpleLinux {
     param(
         [Parameter(Mandatory)][string]$QtDir,
-        [Parameter(Mandatory)][string]$TargetRoot
+        [Parameter(Mandatory)][string]$TargetRoot,
+        [string]$QtDirName = "simpleLinux"
     )
     # 排除非源码目录，避免把 .git（几十~上百 MB）、.workbuddy、cmake-build*（IDE/构建产物）打进 SDK。
     # 规则集中在 copyUtils.ps1 的 Get-PackIgnoreDirs（"qt"），与 py 的 PACK_IGNORE_DIRS["qt"] 一一对应：
     #   * cmake-build* 必须写成通配：实际目录名是 cmake-build-release-vs2019_x64 / cmake-build-debug 等，
-    #     写精确名（cmake-build-release）根本匹配不上，会整份拷进 simpleLinux。
+    #     写精确名（cmake-build-release）根本匹配不上，会整份拷进 Qt 源码目录。
     #   * "cmake"（无横线）不能排除 —— A910_qt\cmake 里是 toolchain-*.cmake 源码。
     $ignore = @(Get-PackIgnoreDirs -Kind qt)
-    $dst = Join-Path $TargetRoot "simpleLinux"
+    $dst = Join-Path $TargetRoot $QtDirName
 
     # 库目录单独处理，避免被源码树那趟拷贝漏掉/拷成空文件
     $libDir = Find-QtLinuxLibDir -QtDir $QtDir
@@ -408,7 +412,7 @@ function Copy-QtSimpleLinux {
 function Copy-LinuxBuildLibs {
     <#
         .SYNOPSIS
-            把 SDK 的 Linux 构建产物（整组 .so：主库 + *Algo* + onnx/opencv）补进包内 simpleLinux 的架构目录。
+            把 SDK 的 Linux 构建产物（整组 .so：主库 + *Algo* + onnx/opencv）补进包内 Qt 源码目录的架构目录。
         .DESCRIPTION
             *_qt 工程里 checked-in 的 shared/Linux/<arch> 是**旧库**，只有 libFAP.so + libusb/libuvc；
             算法拆成独立 .so 后必须与主库同目录（OXiAlgoLoader 从主库自身目录加载），
@@ -424,16 +428,17 @@ function Copy-LinuxBuildLibs {
         [Parameter(Mandatory)][string]$TargetRoot,
         [Parameter(Mandatory)][string]$SdkDir,
         [Parameter(Mandatory)][string]$Version,
-        [string]$Prefix = ""
+        [string]$Prefix = "",
+        [string]$QtDirName = "simpleLinux"
     )
-    $qtRoot = Join-Path $TargetRoot "simpleLinux"
+    $qtRoot = Join-Path $TargetRoot $QtDirName
     if (-not (Test-Path -LiteralPath $qtRoot -PathType Container)) {
-        Write-Host "[跳过] 包内没有 simpleLinux，跳过 Linux 库同步"
+        Write-Host "[跳过] 包内没有 $QtDirName，跳过 Linux 库同步"
         return
     }
     $archDirs = Get-LinuxArchDirs -Root $qtRoot
     if ($archDirs.Count -eq 0) {
-        Write-Host "[跳过] simpleLinux 下没有架构目录（linux\<arch> / shared\Linux\<arch> / <arch>），跳过 Linux 库同步"
+        Write-Host "[跳过] $QtDirName 下没有架构目录（linux\<arch> / shared\Linux\<arch> / <arch>），跳过 Linux 库同步"
         return
     }
 
@@ -533,30 +538,127 @@ function Copy-LinuxBuildLibs {
     }
 }
 
-function Copy-LoongArchArtifacts {
+function Trim-SdkLibDirs {
     <#
         .SYNOPSIS
-            把源码树里已有的龙芯 LoongArch64 产物拷进包的 simpleLinux 对应目录（只拷不构建）。
+            清理 simpleQT 内 shared\ / static\ 各架构目录，只保留 SDK 自有库（白名单）。
         .DESCRIPTION
-            龙芯走独立的 Docker 构建（BuildTools 的「龙芯构建」按钮），不属于 buildOXiAll.sh 的
-            x64/aarch64 构建链路；Get-LinuxArchDirs / Get-LinuxBuildDirs 也只认 aarch64/x64/arm，
-            所以打包必须显式按龙芯构建的三处落点把源码树产物刷新进包，否则包里要么缺龙芯、
-            要么停在几个月前的旧库：
+            Copy-QtSimpleLinux 整目录复制源码树，会把 checked-in 的整套 Qt/X11 系统运行库
+            （libQt5* / libX* / libxcb* / libicu* 等近百个 so）和 demo 可执行（GSerQT_x64
+            等）一并拷进 shared\Linux\<arch>——这些不是交付库，且体积极大。
 
-              <QtDir>\loongarch64_build         -> <pkg>\simpleLinux\loongarch64_build
-              <QtDir>\shared\Linux\loongarch64  -> <pkg>\simpleLinux\shared\Linux\loongarch64
-              <QtDir>\static\Linux\loongarch64  -> <pkg>\simpleLinux\static\Linux\loongarch64
+            本函数在 Copy-LinuxBuildLibs 之后调用，按白名单逐文件过滤：
+              * 保留 libFAP* / libusb* / libuvc* / libonnxruntime* / libopencv* / FAP*（含符号链接与版本后缀）
+              * 其余（Qt/X11 系统库、demo 可执行、备份 *.bak、qt.conf、运行.sh）一律删除
+            onnxruntime 版本收敛：全平台统一 1.25.1 后 libFAPAlgo.so 的 DT_NEEDED 是标准 SONAME
+            （libonnxruntime.so.1），符号链指向最高版本实体；老版本实体（如 .so.1.12.1）删除。
+            opencv 单体库无版本号，按白名单保留。对应 py 的 trim_sdk_lib_dirs。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$TargetRoot,
+        [Parameter(Mandatory)][string]$QtDirName
+    )
+    $qtRoot = Join-Path $TargetRoot $QtDirName
+    if (-not (Test-Path -LiteralPath $qtRoot -PathType Container)) { return }
 
-            不触发 Docker 构建、不改动源码树；源码树里没有龙芯产物时只警告、不中断整包。
+    # 白名单前缀：SDK 自有库。Windows 侧 FAP.dll/lib/libusb-1.0.lib 也在此列。
+    $keepPrefixes = @("libFAP", "libusb", "libuvc", "libonnxruntime", "libopencv", "FAP", "onnxruntime")
+
+    # onnxruntime 版本收敛（2026-12-14）：全平台统一到 1.25.1 后，libFAPAlgo.so 的
+    # DT_NEEDED 是标准 SONAME（libonnxruntime.so.1），符号链 libonnxruntime.so.1 指向
+    # 最高版本实体，老版本实体（如 1.12.1/1.12.0）不再被任何库引用。
+    # 这里动态求包内版本号最高的实体并保留它，删除其余版本化实体；
+    # 不硬编码 1.25.1，将来升版本也能自动收敛。providers_shared.so / 无版本号符号链不受影响。
+    $onnxKeepVersion = $null
+    foreach ($f in @(Get-ChildItem -LiteralPath $qtRoot -File -Force -Recurse -ErrorAction SilentlyContinue)) {
+        if ($f.Name -match '^libonnxruntime\.so\.(\d+\.\d+\.\d+)$') {
+            try {
+                $vv = [version]$Matches[1]
+                if ($null -eq $onnxKeepVersion -or $vv -gt $onnxKeepVersion) { $onnxKeepVersion = $vv }
+            } catch { }
+        }
+    }
+    $removed = 0
+    foreach ($group in @("shared", "static")) {
+        $groupRoot = Join-Path $qtRoot $group
+        if (-not (Test-Path -LiteralPath $groupRoot -PathType Container)) { continue }
+        # 架构目录是两层：shared\Linux\x64 / static\linux\aarch64 / shared\Win\X86 等，
+        # 必须递归到文件层；只扫 group 下一层会命中 <Linux>/<Win> 这种中间目录、一个文件都清不到。
+        foreach ($f in @(Get-ChildItem -LiteralPath $groupRoot -File -Force -Recurse -ErrorAction SilentlyContinue)) {
+            $name = $f.Name
+            # 备份/临时文件（*.bak*）即使名字命中白名单也一律删除
+            $isBak = ($name -like "*.bak*")
+            # 老版本 onnxruntime 实体（非最高版本）：一律删除
+            $isOldOnnx = $false
+            if ($null -ne $onnxKeepVersion -and $name -match '^libonnxruntime\.so\.(\d+\.\d+\.\d+)$') {
+                try { $isOldOnnx = ([version]$Matches[1]) -lt $onnxKeepVersion } catch { }
+            }
+            $keep = $false
+            if (-not $isBak -and -not $isOldOnnx) {
+                foreach ($pfx in $keepPrefixes) {
+                    if ($name.StartsWith($pfx, [System.StringComparison]::OrdinalIgnoreCase)) { $keep = $true; break }
+                }
+            }
+            if (-not $keep) {
+                try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $removed++ }
+                catch { Write-Warning "[清理失败] $($f.FullName): $_" }
+            }
+        }
+    }
+    if ($removed -gt 0) {
+        Write-Host "  [精简] 已清理 $removed 个非 SDK 库/文件（Qt 系统库、demo、备份等）"
+    }
+}
+
+function Copy-UosArtifacts {
+    <#
+        .SYNOPSIS
+            把 Qt 源码树里的 uso（UOS 整机运行包：GSerQT_x64 + 整组系统 so + 算法/模型）拷到包根。
+        .DESCRIPTION
+            uso 目录体积大（200MB+）且是平台整机产物，不适合塞进 simpleQT 源码目录；
+            单独拷到包根，与 win_X64Demo / win_X86Demo 同级。目录不存在时只提示、不中断。
+            对应 py 的 copy_uos_artifacts。
     #>
     param(
         [Parameter(Mandatory)][string]$QtDir,
         [Parameter(Mandatory)][string]$TargetRoot
     )
+    $src = Join-Path $QtDir "uso"
+    $dst = Join-Path $TargetRoot "uso"
+    if (-not (Test-Path -LiteralPath $src -PathType Container)) {
+        Write-Host "  [跳过] UOS 运行包目录不存在: $src"
+        return
+    }
+    if (Test-Path -LiteralPath $dst) { Remove-DirectorySafe $dst }
+    [void](Copy-DirectoryFiltered -SrcDir $src -DstDir $dst -Label "UOS运行包")
+    Write-Host "  [UOS] $dst <- $src"
+}
+
+function Copy-LoongArchArtifacts {
+    <#
+        .SYNOPSIS
+            把源码树里已有的龙芯 LoongArch64 产物拷进包根 loongarch64_build（只拷不构建）。
+        .DESCRIPTION
+            龙芯走独立的 Docker 构建（OXiTools 的「龙芯构建」按钮），不属于 buildOXiAll.sh 的
+            x64/aarch64 构建链路；Get-LinuxArchDirs / Get-LinuxBuildDirs 也只认 aarch64/x64/arm，
+            所以打包必须显式按龙芯构建的三处落点把源码树产物刷新进包，否则包里要么缺龙芯、
+            要么停在几个月前的旧库：
+
+              <QtDir>\loongarch64_build         -> <pkg>\loongarch64_build       （构建产物，与 win_X64Demo 同级）
+              <QtDir>\shared\Linux\loongarch64  -> <pkg>\<QtDirName>\shared\Linux\loongarch64 （库，留在 simpleQT）
+              <QtDir>\static\Linux\loongarch64  -> <pkg>\<QtDirName>\static\Linux\loongarch64 （库，留在 simpleQT）
+
+            不触发 Docker 构建、不改动源码树；源码树里没有龙芯产物时只警告、不中断整包。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$QtDir,
+        [Parameter(Mandatory)][string]$TargetRoot,
+        [string]$QtDirName = "simpleLinux"
+    )
     $pairs = @(
-        @{ Src = (Join-Path $QtDir "loongarch64_build");           Dst = (Join-Path $TargetRoot "simpleLinux\loongarch64_build") },
-        @{ Src = (Join-Path $QtDir "shared\Linux\loongarch64");    Dst = (Join-Path $TargetRoot "simpleLinux\shared\Linux\loongarch64") },
-        @{ Src = (Join-Path $QtDir "static\Linux\loongarch64");    Dst = (Join-Path $TargetRoot "simpleLinux\static\Linux\loongarch64") }
+        @{ Src = (Join-Path $QtDir "loongarch64_build");           Dst = (Join-Path $TargetRoot "loongarch64_build") },
+        @{ Src = (Join-Path $QtDir "shared\Linux\loongarch64");    Dst = (Join-Path $TargetRoot "$QtDirName\shared\Linux\loongarch64") },
+        @{ Src = (Join-Path $QtDir "static\Linux\loongarch64");    Dst = (Join-Path $TargetRoot "$QtDirName\static\Linux\loongarch64") }
     )
     $copied = 0
     foreach ($p in $pairs) {
@@ -671,9 +773,14 @@ function New-SdkPackage {
 
     # -------------------------
     # windows  （copy_win_lib 控制：库 + simpleWin 源码 + demo 测试案例）
+    #   win_demo_from_qt=true 时 win_X86Demo/win_X64Demo 取 *_qt 的 Windows demo
+    #   （GSerQT_x86.exe / GSerQT_x64.exe + 完整 Qt 插件），不再用 *_win 的 MFC demo，
+    #   且整块跳过 simpleWin：该机型连 Windows 源码一并不要，Qt 源码改放 simpleQT。
     # -------------------------
+    $winDemoFromQt = ($Config.ContainsKey('win_demo_from_qt') -and [bool]$Config.win_demo_from_qt)
     if ($Config.copy_win_lib) {
-        if (-not $OnlyApp) {
+        if (-not $OnlyApp -and -not $winDemoFromQt) {
+            # 仅 MFC demo 机型需要 simpleWin 源码树 + 两套 Win 库。
             # ⚠️ 顺序不能反：Copy-WinSourceCode 的 robocopy 会先删掉目标 simpleWin 整个目录，
             # 库必须等源码树拷完再写进 simpleWin\{libx86,libx64,shared\...}
             Copy-WinSourceCode -SrcDir $WinDir -TargetRoot $target
@@ -681,7 +788,11 @@ function New-SdkPackage {
             # 静态那套（simpleWin\static\lib<arch>）同样来自源码树里的旧文件，必须单独刷新
             Copy-WinStaticLibs -TargetRoot $target -SdkDir $SdkDir -LibName $Config.lib
         }
-        Copy-WinExe -SrcDir $WinDir -TgRoot $target -SdkDir $SdkDir
+        if ($winDemoFromQt) {
+            Copy-QtWinExe -QtDir $QtDir -TgRoot $target
+        } else {
+            Copy-WinExe -SrcDir $WinDir -TgRoot $target -SdkDir $SdkDir
+        }
     } else {
         Write-Host "[跳过] copy_win_lib=false：不拷贝 Win demo（库 / simpleWin 源码 / win_X86Demo、win_X64Demo 测试案例）"
     }
@@ -701,21 +812,29 @@ function New-SdkPackage {
     }
 
     # -------------------------
-    # Qt simpleLinux  （copy_linux_lib 控制：Qt 源码 + linux/ 预编译库，只拷不构建）
+    # Qt 源码  （copy_linux_lib 控制：Qt 源码 + linux/ 预编译库，只拷不构建）
+    #   win_demo_from_qt=true 机型整包走 Qt 布局，目录名用 simpleQT；
+    #   其它机型保持 simpleLinux，避免改变既有 SDK 包结构。
     # -------------------------
+    $qtDirName = if ($winDemoFromQt) { "simpleQT" } else { "simpleLinux" }
     if ($Config.copy_linux_lib) {
         if (-not $OnlyApp) {
-            Copy-QtSimpleLinux -QtDir $QtDir -TargetRoot $target
-            # 同一份 *_qt 里的 simpleLinux\{shared,static}\Win\<arch> 也是 checked-in 旧库
-            Copy-QtWinLibs -TargetRoot $target -SdkDir $SdkDir -LibName $Config.lib
+            Copy-QtSimpleLinux -QtDir $QtDir -TargetRoot $target -QtDirName $qtDirName
+            # 同一份 *_qt 里的 <QtDir>\{shared,static}\Win\<arch> 也是 checked-in 旧库
+            Copy-QtWinLibs -TargetRoot $target -SdkDir $SdkDir -LibName $Config.lib -QtDirName $qtDirName
             # demo 自带的 shared/Linux/<arch> 是旧库（只有主库 + usb/uvc），
             # 算法库 / onnx / opencv 必须从构建产物整组补齐，否则客户机加载失败
-            Copy-LinuxBuildLibs -TargetRoot $target -SdkDir $SdkDir -Version $version -Prefix $Config.prefix
+            Copy-LinuxBuildLibs -TargetRoot $target -SdkDir $SdkDir -Version $version -Prefix $Config.prefix -QtDirName $qtDirName
+            # UOS 整机运行包（uso）：从 Qt 源码树拷到包根，与 win_X64Demo 同级（不进 simpleQT）
+            Copy-UosArtifacts -QtDir $QtDir -TargetRoot $target
             # 龙芯走独立 Docker 构建、不在 Get-LinuxArchDirs 的探测范围内，必须显式拷进包
-            Copy-LoongArchArtifacts -QtDir $QtDir -TargetRoot $target
+            Copy-LoongArchArtifacts -QtDir $QtDir -TargetRoot $target -QtDirName $qtDirName
+            # 所有库补齐后再按白名单精简：删掉整目录复制带进来的 Qt/X11 系统库、demo 可执行、备份等，
+            # 只保留 SDK 自有库（libFAP/libusb/libuvc/onnx/opencv 及符号链接）
+            Trim-SdkLibDirs -TargetRoot $target -QtDirName $qtDirName
         }
     } else {
-        Write-Host "[跳过] copy_linux_lib=false：不拷贝 simpleLinux（Qt 源码 + linux/ 下的预编译库）"
+        Write-Host "[跳过] copy_linux_lib=false：不拷贝 Qt 源码（$qtDirName + linux/ 下的预编译库）"
     }
 
     # -------------------------
@@ -794,7 +913,7 @@ if ($sdk.ContainsKey('headers') -and $sdk.headers) { $rawHeaders = @($sdk.header
 $sdk['headers'] = @($rawHeaders | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
 # 布尔值安全转换（缺字段按 false 处理，避免 StrictMode/绑定异常）
-foreach ($flag in @('copy_win_lib', 'copy_android_lib', 'copy_linux_lib', 'keep_latest_doc', 'should_package')) {
+foreach ($flag in @('copy_win_lib', 'copy_android_lib', 'copy_linux_lib', 'keep_latest_doc', 'should_package', 'win_demo_from_qt')) {
     $sdk[$flag] = if ($sdk.ContainsKey($flag) -and $null -ne $sdk[$flag]) { [bool]$sdk[$flag] } else { $false }
 }
 
