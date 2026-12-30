@@ -7,10 +7,12 @@ use crate::loongarch::{LoongBuilder, LoongOptions};
 use crate::native_runner::NativeTask;
 use crate::repo::Layout;
 use crate::runner::{Line, Runner, SpawnSpec, Stream};
+use crate::sysinfo::{self, Block as InfoBlock, Section as InfoSection, SysInfo};
 use crate::wifi;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
 
 // egui 用 eframe 的重导出，避免自己再加一条 egui 依赖导致版本对不上
 use eframe::egui::{self, Color32, RichText};
@@ -46,21 +48,30 @@ const COPY_IDX: [usize; 3] = [0, 1, 2];
 const BUILD_LEFT: [usize; 3] = [6, 7, 5];
 const BUILD_RIGHT: [usize; 2] = [4, 8];
 
-// ---------------- 设计稿配色 ----------------
-const C_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1d);
-const C_CARD: Color32 = Color32::from_rgb(0x17, 0x20, 0x2c);
-const C_CARD_HOVER: Color32 = Color32::from_rgb(0x20, 0x2d, 0x3c);
-const C_BORDER: Color32 = Color32::from_rgb(0x2c, 0x3b, 0x4e);
-const C_TEXT: Color32 = Color32::from_rgb(0xe6, 0xed, 0xf5);
-const C_MUTED: Color32 = Color32::from_rgb(0x8a, 0x98, 0xab);
-const C_BLUE: Color32 = Color32::from_rgb(0x2f, 0x7f, 0xf5);
-const C_BLUE_DARK: Color32 = Color32::from_rgb(0x1d, 0x6d, 0xe0);
-const C_GREEN: Color32 = Color32::from_rgb(0x3f, 0xc1, 0x72);
-const C_YELLOW: Color32 = Color32::from_rgb(0xe3, 0xb3, 0x41);
-const C_RED: Color32 = Color32::from_rgb(0xf0, 0x6a, 0x63);
-const C_TRACK_OFF: Color32 = Color32::from_rgb(0x39, 0x47, 0x59);
+// ---------------- 浅色清爽配色 ----------------
+// 浅灰蓝底 + 纯白卡片 + 深蓝主色，文字用深蓝灰保证对比度，
+// 等级色在浅底上加深，避免荧光感与看不清。
+const C_BG: Color32 = Color32::from_rgb(0xf3, 0xf6, 0xfa);
+const C_CARD: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+const C_CARD_HOVER: Color32 = Color32::from_rgb(0xea, 0xf1, 0xfb);
+const C_BORDER: Color32 = Color32::from_rgb(0xd8, 0xe1, 0xed);
+const C_TEXT: Color32 = Color32::from_rgb(0x1f, 0x2d, 0x3d);
+const C_MUTED: Color32 = Color32::from_rgb(0x5c, 0x6e, 0x84);
+const C_BLUE: Color32 = Color32::from_rgb(0x25, 0x63, 0xeb);
+const C_BLUE_DARK: Color32 = Color32::from_rgb(0x1d, 0x4e, 0xd8);
+const C_GREEN: Color32 = Color32::from_rgb(0x15, 0x80, 0x3d);
+const C_YELLOW: Color32 = Color32::from_rgb(0xb4, 0x53, 0x09);
+const C_RED: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
+const C_TRACK_OFF: Color32 = Color32::from_rgb(0xcb, 0xd5, 0xe1);
 
-/// 圆角、带描边的深色卡片（设计稿里所有分区都用这一套）
+/// 让卡片内容至少占满当前可用宽度：egui 的 Frame 会按内容 min_rect 收缩，
+/// 只放短文本时卡片会缩成一小条，插入一个零高度的全宽占位即可撑开。
+fn expand_full_width(ui: &mut egui::Ui) {
+    let w = ui.available_width();
+    ui.allocate_exact_size(egui::vec2(w, 0.0), egui::Sense::hover());
+}
+
+/// 圆角、带细描边的白色卡片（所有分区统一这一套）
 fn card_frame() -> egui::Frame {
     egui::Frame::default()
         .fill(C_CARD)
@@ -261,7 +272,7 @@ fn toggle(ui: &mut egui::Ui, enabled: bool, value: &mut bool) -> egui::Response 
         let knob = if enabled {
             Color32::WHITE
         } else {
-            Color32::from_rgb(0x9a, 0xa5, 0xb4)
+            Color32::from_rgb(0xa8, 0xb6, 0xc8)
         };
         ui.painter().rect_filled(rect, rect.height() / 2.0, track);
         let r = rect.height() / 2.0 - 2.5;
@@ -311,8 +322,8 @@ pub struct App {
     inner: Result<Inner, String>,
     /// 启动后是否已经按窗口外框尺寸精修过一次居中（只做一次，之后不干涉用户拖动窗口）
     centered_once: bool,
-    /// 是否已经把 Windows 原生标题栏切成深色（失败则下一帧重试）
-    dark_titlebar_once: bool,
+    /// 是否已经把 Windows 原生标题栏对齐为浅色主题（失败则下一帧重试）
+    titlebar_once: bool,
 }
 
 impl App {
@@ -322,7 +333,7 @@ impl App {
         App {
             inner: Inner::try_new(),
             centered_once: false,
-            dark_titlebar_once: false,
+            titlebar_once: false,
         }
     }
 
@@ -552,14 +563,14 @@ fn selftest_lines() -> (Vec<String>, bool) {
     (r.lines, r.pass)
 }
 
-/// 把 Windows 原生标题栏切成深色，并尽量对齐界面配色。
+/// 把 Windows 原生标题栏切为浅色，并与界面底色对齐。
 ///
-/// 系统默认是浅色主题时，标题栏会是一条灰白横条，和深色界面明显不搭。
+/// 系统默认是深色主题时，标题栏会是一条黑色横条，和浅色界面明显不搭。
 /// 这里用 DWM 属性覆盖（保留原生拖动 / 最小化 / 最大化 / 关闭按钮，无需自绘标题栏）：
-/// 20/19 = DWMWA_USE_IMMERSIVE_DARK_MODE（20 为现行值，19 兼容早期 Win10），
+/// 20/19 = DWMWA_USE_IMMERSIVE_DARK_MODE（20 为现行值，19 兼容早期 Win10；设 0 关闭深色），
 /// 35/36/34 = 标题栏底色 / 标题文字色 / 边框色（Win11 起支持，老系统返回错误码忽略）。
 #[cfg(target_os = "windows")]
-fn enable_dark_titlebar(frame: &eframe::Frame) -> bool {
+fn apply_light_titlebar(frame: &eframe::Frame) -> bool {
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
     let Ok(handle) = frame.window_handle() else {
         return false; // 窗口还没建好，下一帧再试
@@ -575,12 +586,12 @@ fn enable_dark_titlebar(frame: &eframe::Frame) -> bool {
     };
     let mut ok = false;
     unsafe {
-        let on: i32 = 1;
+        let off: i32 = 0;
         for attr in [20u32, 19u32] {
             ok |= DwmSetWindowAttribute(
                 hwnd,
                 attr,
-                (&on as *const i32).cast(),
+                (&off as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
             ) == 0;
         }
@@ -601,7 +612,7 @@ fn enable_dark_titlebar(frame: &eframe::Frame) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn enable_dark_titlebar(_frame: &eframe::Frame) -> bool {
+fn apply_light_titlebar(_frame: &eframe::Frame) -> bool {
     true
 }
 
@@ -617,10 +628,16 @@ unsafe extern "system" {
 }
 
 impl eframe::App for App {
+    /// eframe 默认清屏色是近黑 rgba(12,12,12,180)，浅色主题下会在面板四周
+    /// 露出一圈黑边；改成与右侧面板一致的浅灰蓝底，让整个窗口底色统一。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        C_BG.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        // 原生标题栏改深色：只在首帧成功设置一次，之后系统主题变化不反复干预。
-        if !self.dark_titlebar_once {
-            self.dark_titlebar_once = enable_dark_titlebar(frame);
+        // 原生标题栏对齐浅色：只在首帧成功设置一次，之后系统主题变化不反复干预。
+        if !self.titlebar_once {
+            self.titlebar_once = apply_light_titlebar(frame);
         }
 
         // `NativeOptions.centered` 只按「内容区」尺寸算位置，没把标题栏/边框算进去，
@@ -642,7 +659,7 @@ impl eframe::App for App {
                     ui.add_space(24.0);
                     ui.heading("初始化失败");
                     ui.add_space(8.0);
-                    ui.colored_label(Color32::from_rgb(220, 80, 80), msg.as_str());
+                    ui.colored_label(C_RED, msg.as_str());
                     ui.add_space(12.0);
                     ui.label("可通过环境变量 SCRIPT_REPO_ROOT 指定脚本仓库根目录后重试。");
                 });
@@ -651,7 +668,30 @@ impl eframe::App for App {
     }
 }
 
+/// 顶部主标签页：原构建界面与「本机信息」并列切换。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    Build,
+    SysInfo,
+}
+
+impl Tab {
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Build => "构建工具",
+            Tab::SysInfo => "本机信息",
+        }
+    }
+}
+
 struct Inner {
+    tab: Tab,
+    /// 本机信息采集结果（首次切到「本机信息」时后台采集）
+    sysinfo: Option<SysInfo>,
+    sysinfo_rx: Option<Receiver<SysInfo>>,
+    sysinfo_error: Option<String>,
+    /// 「已复制到剪贴板」提示的截止时刻
+    copied_until: Option<std::time::Instant>,
     layout: Layout,
     store: ConfigStore,
     selected: usize,
@@ -733,6 +773,11 @@ impl Inner {
         }
 
         Ok(Inner {
+            tab: Tab::Build,
+            sysinfo: None,
+            sysinfo_rx: None,
+            sysinfo_error: None,
+            copied_until: None,
             layout,
             store,
             selected: 0,
@@ -1037,6 +1082,7 @@ impl Inner {
 
     fn ui(&mut self, ctx: &egui::Context) {
         self.drain_runner();
+        self.poll_sysinfo(ctx);
 
         // 运行期间定时唤醒界面：子进程退出后，孙进程可能仍握着 stdout/stderr，
         // 读取线程等不到 EOF 就不会再 request_repaint —— 没有这个定时重绘，
@@ -1052,7 +1098,99 @@ impl Inner {
             .is_some_and(|r| !r.process_exited());
         // 收尾阶段「停止」仍可用，作为状态万一卡住时的手动复位入口。
         let has_runner = self.runner.is_some() || self.native.is_some();
-        // 顶部条已整行移除；项目下拉在右侧、路径信息上方。窗口名由 main.rs 的 with_title 显示。
+
+        self.tab_bar(ctx);
+        match self.tab {
+            Tab::Build => self.ui_build(ctx, running, has_runner),
+            Tab::SysInfo => self.ui_sysinfo(ctx),
+        }
+    }
+
+    /// 顶部标签栏：构建工具 / 本机信息。
+    fn tab_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("main_tabs")
+            .exact_height(42.0)
+            .frame(
+                egui::Frame::default()
+                    .fill(C_CARD)
+                    .stroke(egui::Stroke::new(1.0, C_BORDER))
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for tab in [Tab::Build, Tab::SysInfo] {
+                        let active = self.tab == tab;
+                        let resp = ui.add(
+                            egui::Button::new(
+                                RichText::new(tab.label())
+                                    .size(14.0)
+                                    .strong()
+                                    .color(if active { C_BLUE } else { C_MUTED }),
+                            )
+                            .frame(false)
+                            .min_size(egui::vec2(92.0, 40.0)),
+                        );
+                        if resp.hovered() && !active {
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                4.0,
+                                C_CARD_HOVER,
+                            );
+                        }
+                        if active {
+                            let r = resp.rect;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(r.left() + 6.0, r.bottom() - 1.0),
+                                    egui::pos2(r.right() - 6.0, r.bottom() - 1.0),
+                                ],
+                                egui::Stroke::new(2.5, C_BLUE),
+                            );
+                        }
+                        if resp.clicked() {
+                            self.tab = tab;
+                            if tab == Tab::SysInfo && self.sysinfo.is_none() && self.sysinfo_rx.is_none() {
+                                self.start_sysinfo_collect();
+                            }
+                        }
+                    }
+                });
+            });
+    }
+
+    /// 收取后台采集完成的本机信息；采集中定时重绘。
+    fn poll_sysinfo(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.sysinfo_rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(info) => {
+                self.sysinfo = Some(info);
+                self.sysinfo_error = None;
+                self.sysinfo_rx = None;
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.sysinfo_rx = None;
+                self.sysinfo_error = Some("本机信息采集失败，请点「刷新」重试".to_string());
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn start_sysinfo_collect(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(sysinfo::collect());
+        });
+        self.sysinfo_rx = Some(rx);
+        self.sysinfo_error = None;
+    }
+
+    /// 原构建界面：左侧输出日志 + 右侧项目与开关控制区。
+    fn ui_build(&mut self, ctx: &egui::Context, running: bool, has_runner: bool) {
         let status = if running {
             "运行中…".to_string()
         } else {
@@ -1067,7 +1205,7 @@ impl Inner {
         let max_log_w = (screen_w - MIN_CTRL_WIDTH).max(LOG_MIN_WIDTH);
         let log_panel = egui::SidePanel::left("log")
             .resizable(true)
-            // 不画那条常驻的浅灰竖分隔线（与深色设计不搭）。
+            // 不画那条常驻的竖分隔线（浅色界面用留白分隔更干净）。
             // 鼠标移到分界处或拖拽调宽时 egui 仍会用 hover/active 描边给出反馈，
             // 所以拖拽调宽功能不变。
             .show_separator_line(false)
@@ -1094,8 +1232,7 @@ impl Inner {
             .show(ctx, |ui| {
                 log_header(ui, &mut clear_requested);
                 ui.add_space(6.0);
-                // 头部下方分隔线用主题边框色自绘：egui 默认 separator 是浅灰，
-                // 在深色卡片里会显得像一条突兀的灰条。
+                // 头部下方分隔线用主题边框色自绘，和卡片描边保持同一浅灰蓝。
                 let (line_rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 1.0),
                     egui::Sense::hover(),
@@ -1226,6 +1363,87 @@ impl Inner {
                     });
             });
         self.ctrl_rect = ctrl.response.rect;
+    }
+
+    /// 「本机信息」页：Rust 采集的软硬件信息表格 + 复制按钮。
+    fn ui_sysinfo(&mut self, ctx: &egui::Context) {
+        let info = self.sysinfo.clone();
+        let collecting = self.sysinfo_rx.is_some();
+        let error = self.sysinfo_error.clone();
+        let copied = self.copied_until.is_some_and(|t| t > std::time::Instant::now());
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::default().fill(C_BG).inner_margin(egui::Margin {
+                    left: 14,
+                    right: 14,
+                    top: 12,
+                    bottom: 12,
+                }),
+            )
+            .show(ctx, |ui| {
+                card_frame().show(ui, |ui| {
+                    expand_full_width(ui);
+                    ui.horizontal(|ui| {
+                        icon(ui, Icon::Doc, C_BLUE);
+                        ui.label(RichText::new("本机配置信息（Windows）").size(16.0).strong().color(C_TEXT));
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+                        if icon_button(ui, Icon::Copy, "复制信息", true, info.is_some(), 108.0)
+                            .on_hover_text("把全部信息以 Markdown 格式复制到剪贴板")
+                            .clicked()
+                        {
+                            if let Some(ref info) = info {
+                                ui.ctx().copy_text(info.to_markdown());
+                                self.copied_until =
+                                    Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                            }
+                        }
+                        if icon_button(ui, Icon::Reload, "刷新", false, !collecting, 76.0)
+                            .on_hover_text("重新采集本机软硬件信息")
+                            .clicked()
+                        {
+                            self.start_sysinfo_collect();
+                        }
+                        if copied {
+                            ui.label(RichText::new("已复制到剪贴板").size(12.5).color(C_GREEN));
+                        } else if collecting {
+                            ui.label(RichText::new("采集中…").size(12.5).color(C_YELLOW));
+                        } else if let Some(ref info) = info {
+                            ui.label(
+                                RichText::new(format!("采集时间：{}", info.collected_at))
+                                    .size(12.5)
+                                    .color(C_MUTED),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+
+                let Some(info) = info else {
+                    card_frame().show(ui, |ui| {
+                        expand_full_width(ui);
+                        ui.add_space(20.0);
+                        if let Some(err) = error {
+                            ui.colored_label(C_RED, err);
+                        } else {
+                            ui.label(RichText::new("正在采集本机信息…").size(14.0).color(C_MUTED));
+                        }
+                        ui.add_space(20.0);
+                    });
+                    return;
+                };
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (i, section) in info.sections.iter().enumerate() {
+                            render_info_section(ui, section, i);
+                            ui.add_space(10.0);
+                        }
+                    });
+            });
     }
 
     /// 三个主动作按钮：执行（蓝色主按钮）/ 生成文档 / 停止
@@ -1383,6 +1601,123 @@ fn path_info(ui: &mut egui::Ui, store: &ConfigStore, key: &str) -> egui::Rect {
         })
         .response
         .rect
+}
+
+/// 把一节本机信息渲染成卡片：小标题 + 表格 / 说明 / 要点。
+fn render_info_section(ui: &mut egui::Ui, section: &InfoSection, idx: usize) {
+    card_frame().show(ui, |ui| {
+        expand_full_width(ui);
+        let inner_w = ui.available_width();
+        ui.horizontal(|ui| {
+            icon(ui, Icon::Layers, C_BLUE);
+            ui.label(RichText::new(&section.title).size(15.0).strong().color(C_TEXT));
+        });
+        ui.add_space(6.0);
+        for (bi, block) in section.blocks.iter().enumerate() {
+            let id = (idx, bi);
+            match block {
+                InfoBlock::Heading(t) => {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(t).size(13.5).strong().color(C_BLUE_DARK));
+                    ui.add_space(2.0);
+                }
+                InfoBlock::Bold(t) => {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(t).size(13.0).strong().color(C_TEXT));
+                    ui.add_space(2.0);
+                }
+                InfoBlock::Note(t) => {
+                    let plain = t.trim_matches('_');
+                    ui.label(RichText::new(plain).size(12.5).italics().color(C_MUTED));
+                }
+                InfoBlock::Bullet { label, value } => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{label}：")).size(12.5).strong().color(C_TEXT));
+                        let resp = ui.label(RichText::new(value).size(12.5).color(C_TEXT));
+                        resp.on_hover_text(value);
+                    });
+                }
+                InfoBlock::Table { header, rows } => {
+                    info_table(ui, inner_w, header, rows, id);
+                }
+            }
+        }
+    });
+}
+
+/// 本机信息表格：固定列宽 + 左对齐 + 隔行底色 + 超长截断（hover 看全文）。
+fn info_table(
+    ui: &mut egui::Ui,
+    inner_w: f32,
+    header: &[String],
+    rows: &[Vec<String>],
+    id: (usize, usize),
+) {
+    let n = header.len().max(1);
+    let col_widths: Vec<f32> = if n == 2 {
+        vec![110.0, (inner_w - 110.0 - 24.0).max(200.0)]
+    } else {
+        let each = ((inner_w - 20.0) / n as f32).max(96.0);
+        vec![each; n]
+    };
+    let total_w = col_widths.iter().sum::<f32>() + 10.0 * (n - 1) as f32;
+    let row_h = 21.0;
+
+    let draw_row = |ui: &mut egui::Ui, cells: Vec<&str>, stripe: bool, bold: bool, muted: bool| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for (ci, text) in cells.iter().enumerate() {
+                let w = col_widths[ci];
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
+                if stripe {
+                    ui.painter().rect_filled(r, 2.0, C_CARD_HOVER);
+                }
+                let color = if muted { C_MUTED } else { C_TEXT };
+                let mut rt = RichText::new(*text).size(12.5).color(color);
+                if bold {
+                    rt = rt.strong();
+                }
+                let galley = egui::WidgetText::from(rt).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    w - 4.0,
+                    egui::FontSelection::Default,
+                );
+                ui.painter().galley(
+                    egui::pos2(r.left() + 2.0, r.center().y - galley.size().y / 2.0),
+                    galley,
+                    color,
+                );
+                resp.on_hover_text(*text);
+            }
+        });
+    };
+
+    egui::ScrollArea::horizontal()
+        .id_salt(("info_tbl", id))
+        .show(ui, |ui| {
+            // 撑开横向滚动区，保证隔行底色铺满整张卡片宽度
+            ui.allocate_exact_size(
+                egui::vec2(total_w.max(inner_w), 0.0),
+                egui::Sense::hover(),
+            );
+            draw_row(
+                ui,
+                header.iter().map(|s| s.as_str()).collect(),
+                false,
+                true,
+                true,
+            );
+            for (ri, r) in rows.iter().enumerate() {
+                draw_row(
+                    ui,
+                    r.iter().map(|s| s.as_str()).collect(),
+                    ri % 2 == 0,
+                    false,
+                    false,
+                );
+            }
+        });
 }
 
 /// 读 `sdk_dir/version.cmake` 里的版本号；文件不存在或没有版本变量时返回 `None`。
@@ -1621,9 +1956,9 @@ fn tune_style(ctx: &egui::Context) {
         .insert(egui::TextStyle::Heading, egui::FontId::proportional(21.0));
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
 
-    // 设计稿：深蓝黑底 + 略浅的卡片。只改背景与默认描边，不用
+    // 浅色清爽：浅灰蓝底 + 白色卡片。只改背景与默认描边，不用
     // override_text_color（它会把日志等级标签的彩色也一并覆盖掉）。
-    let mut v = egui::Visuals::dark();
+    let mut v = egui::Visuals::light();
     v.panel_fill = C_BG;
     v.window_fill = C_BG;
     v.extreme_bg_color = C_CARD;
@@ -1642,13 +1977,15 @@ fn tune_style(ctx: &egui::Context) {
     }
     v.widgets.hovered.weak_bg_fill = C_CARD_HOVER;
     v.widgets.active.weak_bg_fill = C_CARD_HOVER;
-    v.selection.bg_fill = C_BLUE;
+    // 选中高亮用浅蓝底 + 深色文字（egui 0.31 的 Selection 不含文字色字段）
+    v.selection.bg_fill = Color32::from_rgb(0xdb, 0xea, 0xfe);
+    v.selection.stroke = egui::Stroke::new(1.0, C_BLUE);
     style.visuals = v;
 
     // ⚠️ egui 的 Style 按 Theme(Dark/Light) 各存一份，运行时跟随系统主题选择。
-    // 只 set_style() 会只改「当前主题」那一份：在浅色系统的机器上，ComboBox 等
-    // 没有显式设色的控件仍会用浅色默认样式（白底 + 看不见的浅色文字）。
-    // 两个主题都写成同一套深色样式，保证任何系统主题下外观一致。
+    // 只 set_style() 会只改「当前主题」那一份：在深色系统的机器上，ComboBox 等
+    // 没有显式设色的控件仍会用深色默认样式（深底 + 看不清的深色文字）。
+    // 两个主题都写成同一套浅色样式，保证任何系统主题下外观一致。
     ctx.set_style_of(egui::Theme::Dark, style.clone());
     ctx.set_style_of(egui::Theme::Light, style);
 }
@@ -1807,16 +2144,16 @@ set(FAP_VERSION "${FAP_VERSION_MAJOR}.${FAP_VERSION_MINOR}.${FAP_VERSION_PATCH}.
         }
     }
 
-    /// 断言：原顶部栏整行已移除，两栏都顶到窗口顶部；项目下拉框移到右侧控制区、
-    /// 路径信息上方且紧邻（不再横跨整个窗口）。
+    /// 断言：顶部只剩标签栏（构建工具 / 本机信息），两栏从其下方开始；
+    /// 项目下拉框在右侧控制区、路径信息上方且紧邻（不再横跨整个窗口）。
     #[test]
-    fn no_top_bar_combo_above_path_info() {
+    fn tab_bar_on_top_combo_above_path_info() {
         let mut inner = Inner::try_new().expect("仓库定位失败：请在 OXiTools 目录下运行测试");
         let (log, ctrl) =
             panels_after_frames(&mut inner, egui::vec2(DEFAULT_WINDOW_WIDTH, 840.0));
         assert!(
-            log.top() < 20.0 && ctrl.top() < 20.0,
-            "顶部栏应整行移除、两栏从窗口顶部开始：log={log:?} ctrl={ctrl:?}"
+            (36.0..60.0).contains(&log.top()) && (36.0..60.0).contains(&ctrl.top()),
+            "顶部应是约 42px 的标签栏、两栏紧随其下：log={log:?} ctrl={ctrl:?}"
         );
         let combo = inner.project_rect;
         let path = inner.path_rect;
@@ -1855,5 +2192,46 @@ set(FAP_VERSION "${FAP_VERSION_MAJOR}.${FAP_VERSION_MINOR}.${FAP_VERSION_PATCH}.
             assert_eq!(p.len(), 2, "时间戳每段应两位：{}", line.time);
             assert!(p.chars().all(|c| c.is_ascii_digit()));
         }
+    }
+
+    /// 「本机信息」标签页能正常渲染，且复制按钮对应的 Markdown 结构完整
+    #[test]
+    fn sysinfo_tab_renders_and_exports_markdown() {
+        let mut inner = Inner::try_new().expect("仓库定位失败：请在 OXiTools 目录下运行测试");
+        inner.tab = Tab::SysInfo;
+        inner.sysinfo = Some(SysInfo {
+            collected_at: "2026-12-30 10:00:00".into(),
+            computer: "TEST-PC".into(),
+            sections: vec![InfoSection {
+                title: "1. 系统概况".into(),
+                blocks: vec![
+                    InfoBlock::Table {
+                        header: vec!["项目".into(), "值".into()],
+                        rows: vec![vec!["主机名".into(), "TEST-PC".into()]],
+                    },
+                    InfoBlock::Bullet {
+                        label: "公网出口 IP".into(),
+                        value: "1.2.3.4".into(),
+                    },
+                    InfoBlock::Note("_说明_".into()),
+                ],
+            }],
+        });
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(DEFAULT_WINDOW_WIDTH, 840.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| inner.ui(ctx));
+        }
+        let md = inner.sysinfo.as_ref().unwrap().to_markdown();
+        assert!(md.contains("# 本机配置信息（Windows）"));
+        assert!(md.contains("## 1. 系统概况"));
+        assert!(md.contains("| 主机名 | TEST-PC |"));
+        assert!(md.contains("- **公网出口 IP**：1.2.3.4"));
     }
 }

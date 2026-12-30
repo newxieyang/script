@@ -20,6 +20,7 @@ mod logger;
 mod native_runner;
 mod repo;
 mod runner;
+mod sysinfo;
 mod wifi;
 
 use eframe::egui;
@@ -35,6 +36,12 @@ fn main() -> Result<(), eframe::Error> {
     if std::env::args().skip(1).any(|a| a == "--loong-check") {
         let code = loongarch::selftest_check();
         std::process::exit(code);
+    }
+
+    // 本机信息采集自检（打印与「复制信息」相同的 Markdown）：cargo run -- --sysinfo
+    if std::env::args().skip(1).any(|a| a == "--sysinfo") {
+        print!("{}", sysinfo::collect().to_markdown());
+        std::process::exit(0);
     }
 
     let mut viewport = egui::ViewportBuilder::default()

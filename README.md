@@ -36,9 +36,12 @@ cargo test
 cargo build --release
 ./target/release/OXiTools.exe --selftest      # 仓库定位/配置/脚本释放/Python/项目检查
 ./target/release/OXiTools.exe --loong-check   # 仅检查龙芯构建环境，不构建不回传
+./target/release/OXiTools.exe --sysinfo       # 打印本机信息（与界面「复制信息」同内容）
 ```
 
-启动 `OXiTools/target/release/OXiTools.exe`：选择项目 → 核对路径信息 → 设置 9 个构建开关 → 「保存配置」或「执行」。
+启动 `OXiTools/target/release/OXiTools.exe`，顶部有两个标签页：
+- **构建工具**：选择项目 → 核对路径信息 → 设置 9 个构建开关 → 「保存配置」或「执行」。
+- **本机信息**：Rust 实现 `ps/Get-SysConfig.ps1` 的 8 个章节（系统概况、CPU、内存与插槽、主板与 BIOS、磁盘与分区、显卡与显示、网络、开发环境版本），后台采集并表格展示；「复制信息」把完整 Markdown 复制到剪贴板，「刷新」重新采集。
 
 命令行等价入口：
 
