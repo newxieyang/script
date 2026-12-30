@@ -63,6 +63,9 @@ const C_GREEN: Color32 = Color32::from_rgb(0x15, 0x80, 0x3d);
 const C_YELLOW: Color32 = Color32::from_rgb(0xb4, 0x53, 0x09);
 const C_RED: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
 const C_TRACK_OFF: Color32 = Color32::from_rgb(0xcb, 0xd5, 0xe1);
+/// 「本机信息」合并卡片内章节之间的浅灰色分隔条
+const C_DIVIDER: Color32 = Color32::from_rgb(0xd8, 0xe0, 0xea);
+const C_DIVIDER_BG: Color32 = Color32::from_rgb(0xf0, 0xf3, 0xf8);
 
 /// 让卡片内容至少占满当前可用宽度：egui 的 Frame 会按内容 min_rect 收缩，
 /// 只放短文本时卡片会缩成一小条，插入一个零高度的全宽占位即可撑开。
@@ -1382,9 +1385,10 @@ impl Inner {
                 }),
             )
             .show(ctx, |ui| {
+                // 所有本机信息合并为一张卡片，章节之间以浅灰分隔条区分
                 card_frame().show(ui, |ui| {
                     expand_full_width(ui);
-                    ui.horizontal(|ui| {
+                    centered_row(ui, 600.0, 34.0, |ui| {
                         icon(ui, Icon::Doc, C_BLUE);
                         ui.label(RichText::new("本机配置信息（Windows）").size(16.0).strong().color(C_TEXT));
                         ui.add_space(12.0);
@@ -1418,31 +1422,41 @@ impl Inner {
                             );
                         }
                     });
+                    info_divider(ui);
+
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let Some(info) = info else {
+                                ui.add_space(20.0);
+                                if let Some(err) = error {
+                                    centered_rich_texts(
+                                        ui,
+                                        vec![(RichText::new(err).size(14.0), C_RED)],
+                                        20.0,
+                                    );
+                                } else {
+                                    centered_rich_texts(
+                                        ui,
+                                        vec![(
+                                            RichText::new("正在采集本机信息…").size(14.0),
+                                            C_MUTED,
+                                        )],
+                                        20.0,
+                                    );
+                                }
+                                ui.add_space(20.0);
+                                return;
+                            };
+                            for (i, section) in info.sections.iter().enumerate() {
+                                if i > 0 {
+                                    info_divider(ui);
+                                }
+                                render_info_section(ui, section, i);
+                            }
+                            ui.add_space(6.0);
+                        });
                 });
-                ui.add_space(10.0);
-
-                let Some(info) = info else {
-                    card_frame().show(ui, |ui| {
-                        expand_full_width(ui);
-                        ui.add_space(20.0);
-                        if let Some(err) = error {
-                            ui.colored_label(C_RED, err);
-                        } else {
-                            ui.label(RichText::new("正在采集本机信息…").size(14.0).color(C_MUTED));
-                        }
-                        ui.add_space(20.0);
-                    });
-                    return;
-                };
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (i, section) in info.sections.iter().enumerate() {
-                            render_info_section(ui, section, i);
-                            ui.add_space(10.0);
-                        }
-                    });
             });
     }
 
@@ -1603,49 +1617,157 @@ fn path_info(ui: &mut egui::Ui, store: &ConfigStore, key: &str) -> egui::Rect {
         .rect
 }
 
-/// 把一节本机信息渲染成卡片：小标题 + 表格 / 说明 / 要点。
-fn render_info_section(ui: &mut egui::Ui, section: &InfoSection, idx: usize) {
-    card_frame().show(ui, |ui| {
-        expand_full_width(ui);
-        let inner_w = ui.available_width();
-        ui.horizontal(|ui| {
-            icon(ui, Icon::Layers, C_BLUE);
-            ui.label(RichText::new(&section.title).size(15.0).strong().color(C_TEXT));
-        });
-        ui.add_space(6.0);
-        for (bi, block) in section.blocks.iter().enumerate() {
-            let id = (idx, bi);
-            match block {
-                InfoBlock::Heading(t) => {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(t).size(13.5).strong().color(C_BLUE_DARK));
-                    ui.add_space(2.0);
-                }
-                InfoBlock::Bold(t) => {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new(t).size(13.0).strong().color(C_TEXT));
-                    ui.add_space(2.0);
-                }
-                InfoBlock::Note(t) => {
-                    let plain = t.trim_matches('_');
-                    ui.label(RichText::new(plain).size(12.5).italics().color(C_MUTED));
-                }
-                InfoBlock::Bullet { label, value } => {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{label}：")).size(12.5).strong().color(C_TEXT));
-                        let resp = ui.label(RichText::new(value).size(12.5).color(C_TEXT));
-                        resp.on_hover_text(value);
-                    });
-                }
-                InfoBlock::Table { header, rows } => {
-                    info_table(ui, inner_w, header, rows, id);
-                }
-            }
-        }
-    });
+/// 计算在 `r` 内水平居中放置宽度 `content_w` 的内容时的起始 x；过宽退化为左对齐。
+fn centered_x(r: egui::Rect, content_w: f32) -> f32 {
+    if content_w + 4.0 > r.width() {
+        r.left() + 2.0
+    } else {
+        r.center().x - content_w / 2.0
+    }
 }
 
-/// 本机信息表格：固定列宽 + 左对齐 + 隔行底色 + 超长截断（hover 看全文）。
+/// 合并卡片内章节之间的浅灰色分隔条（浅灰底带 + 细分隔线）。
+fn info_divider(ui: &mut egui::Ui) {
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(egui::vec2(w, 10.0), egui::Sense::hover());
+    ui.painter().rect_filled(r, 0.0, C_DIVIDER_BG);
+    ui.painter().line_segment(
+        [egui::pos2(r.left(), r.center().y), egui::pos2(r.right(), r.center().y)],
+        egui::Stroke::new(1.0, C_DIVIDER),
+    );
+}
+
+/// 把一组富文本整体水平居中绘制在一整行里（窄窗口自动退化为左对齐避免裁切）。
+fn centered_rich_texts(
+    ui: &mut egui::Ui,
+    parts: Vec<(RichText, Color32)>,
+    height: f32,
+) -> egui::Response {
+    let w = ui.available_width();
+    let wrap_w = (w - 8.0).max(24.0);
+    let galleys: Vec<(std::sync::Arc<egui::Galley>, Color32)> = parts
+        .into_iter()
+        .map(|(rt, color)| {
+            let galley = egui::WidgetText::from(rt).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                wrap_w,
+                egui::FontSelection::Default,
+            );
+            (galley, color)
+        })
+        .collect();
+    let total: f32 = galleys.iter().map(|(g, _)| g.size().x).sum();
+    let row_h = galleys
+        .iter()
+        .map(|(g, _)| g.size().y)
+        .fold(height, f32::max);
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
+    let mut x = centered_x(r, total + 4.0) + 2.0;
+    for (galley, color) in galleys {
+        let w = galley.size().x;
+        ui.painter()
+            .galley(egui::pos2(x, r.center().y - galley.size().y / 2.0), galley, color);
+        x += w;
+    }
+    resp
+}
+
+/// 在一整行可用宽度内水平居中放置一组控件（标题栏、按钮组等）。
+fn centered_row<R>(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let avail = ui.available_width();
+    let w = width.min(avail);
+    let full = ui
+        .allocate_exact_size(egui::vec2(avail, height), egui::Sense::hover())
+        .0;
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(full.center().x - w / 2.0, full.top()),
+        egui::pos2(full.center().x + w / 2.0, full.top() + height),
+    );
+    ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |child| {
+            child.set_min_height(height);
+            add_contents(child)
+        },
+    )
+    .inner
+}
+
+/// 把一节本机信息渲染进合并卡片：居中标题 + 表格 / 说明 / 要点。
+fn render_info_section(ui: &mut egui::Ui, section: &InfoSection, idx: usize) {
+    expand_full_width(ui);
+    let inner_w = ui.available_width();
+    let title_rt = RichText::new(&section.title).size(15.0).strong().color(C_TEXT);
+    let title_w = egui::WidgetText::from(title_rt.clone())
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
+        .size()
+        .x;
+    centered_row(ui, title_w + 24.0, 24.0, |ui| {
+        icon(ui, Icon::Layers, C_BLUE);
+        ui.label(title_rt);
+    });
+    ui.add_space(6.0);
+    for (bi, block) in section.blocks.iter().enumerate() {
+        let id = (idx, bi);
+        match block {
+            InfoBlock::Heading(t) => {
+                ui.add_space(4.0);
+                centered_rich_texts(
+                    ui,
+                    vec![(RichText::new(t).size(13.5).strong(), C_BLUE_DARK)],
+                    20.0,
+                );
+                ui.add_space(2.0);
+            }
+            InfoBlock::Bold(t) => {
+                ui.add_space(2.0);
+                centered_rich_texts(
+                    ui,
+                    vec![(RichText::new(t).size(13.0).strong(), C_TEXT)],
+                    20.0,
+                );
+                ui.add_space(2.0);
+            }
+            InfoBlock::Note(t) => {
+                let plain = t.trim_matches('_');
+                centered_rich_texts(
+                    ui,
+                    vec![(RichText::new(plain).size(12.5).italics(), C_MUTED)],
+                    18.0,
+                );
+            }
+            InfoBlock::Bullet { label, value } => {
+                let resp = centered_rich_texts(
+                    ui,
+                    vec![
+                        (RichText::new(format!("{label}：")).size(12.5).strong(), C_TEXT),
+                        (RichText::new(value).size(12.5), C_TEXT),
+                    ],
+                    20.0,
+                );
+                resp.on_hover_text(value);
+            }
+            InfoBlock::Table { header, rows } => {
+                info_table(ui, inner_w, header, rows, id);
+            }
+        }
+    }
+}
+
+/// 本机信息表格：固定列宽 + 单元格居中 + 隔行底色 + 超长截断（hover 看全文）。
 fn info_table(
     ui: &mut egui::Ui,
     inner_w: f32,
@@ -1680,11 +1802,14 @@ fn info_table(
                 let galley = egui::WidgetText::from(rt).into_galley(
                     ui,
                     Some(egui::TextWrapMode::Truncate),
-                    w - 4.0,
+                    (w - 4.0).max(20.0),
                     egui::FontSelection::Default,
                 );
                 ui.painter().galley(
-                    egui::pos2(r.left() + 2.0, r.center().y - galley.size().y / 2.0),
+                    egui::pos2(
+                        centered_x(r, galley.size().x),
+                        r.center().y - galley.size().y / 2.0,
+                    ),
                     galley,
                     color,
                 );
@@ -2233,5 +2358,13 @@ set(FAP_VERSION "${FAP_VERSION_MAJOR}.${FAP_VERSION_MINOR}.${FAP_VERSION_PATCH}.
         assert!(md.contains("## 1. 系统概况"));
         assert!(md.contains("| 主机名 | TEST-PC |"));
         assert!(md.contains("- **公网出口 IP**：1.2.3.4"));
+    }
+
+    /// 本机信息卡片内的文本与单元格按内容宽度居中，过宽时退化为左对齐不裁切
+    #[test]
+    fn sysinfo_content_centered() {
+        let r = egui::Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(200.0, 20.0));
+        assert_eq!(centered_x(r, 40.0), 90.0);
+        assert_eq!(centered_x(r, 260.0), 12.0);
     }
 }
