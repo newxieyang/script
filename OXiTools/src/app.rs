@@ -63,7 +63,7 @@ const C_GREEN: Color32 = Color32::from_rgb(0x15, 0x80, 0x3d);
 const C_YELLOW: Color32 = Color32::from_rgb(0xb4, 0x53, 0x09);
 const C_RED: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
 const C_TRACK_OFF: Color32 = Color32::from_rgb(0xcb, 0xd5, 0xe1);
-/// 「本机信息」合并卡片内章节之间的浅灰色细分隔线（无底色、无阴影）
+/// 合并卡片内各分区之间的浅灰色细分隔线（无底色、无阴影）
 const C_DIVIDER: Color32 = Color32::from_rgb(0xe6, 0xeb, 0xf2);
 
 /// 让卡片内容至少占满当前可用宽度：egui 的 Frame 会按内容 min_rect 收缩，
@@ -1296,73 +1296,77 @@ impl Inner {
             self.log.clear();
         }
 
-        // ---------------- 右侧：项目下拉 + 路径信息 + 三张卡片 + 动作按钮 ----------------
+        // ---------------- 右侧：单个合并卡片（项目下拉 + 路径信息 + 三分区 + 动作按钮） ----------------
         let ctrl = egui::CentralPanel::default()
-            .frame(
-                egui::Frame::default().fill(C_BG).inner_margin(egui::Margin {
-                    left: 6,
-                    right: 12,
-                    top: 12,
-                    bottom: 12,
-                }),
-            )
+            .frame(egui::Frame::default().fill(C_BG))
             .show(ctx, |ui| {
-                // 全宽项目下拉卡片，固定在滚动区之外；「● 未保存」同行右侧
-                let project_card = card_frame().show(ui, |ui| {
-                    let dirty = self.dirty();
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("项目:").size(14.0).color(C_MUTED));
-                        icon(ui, Icon::Layers, C_BLUE);
-                        let w = (ui.available_width()
-                            - if dirty { 78.0 } else { 12.0 })
-                            .max(120.0);
-                        let keys = self.store.keys().to_vec();
-                        let current = self.current_key();
-                        egui::ComboBox::from_id_salt("project")
-                            .selected_text(RichText::new(current).size(15.0).color(C_TEXT))
-                            .width(w)
-                            .show_ui(ui, |ui| {
-                                for (i, k) in keys.iter().enumerate() {
-                                    ui.selectable_value(&mut self.selected, i, k.as_str());
-                                }
+                card_frame().show(ui, |ui| {
+                    expand_full_width(ui);
+                    // 项目下拉固定在滚动区之外；「● 未保存」同行右侧
+                    self.project_rect = ui
+                        .allocate_new_ui(
+                            egui::UiBuilder::new()
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                            |ui| {
+                                expand_full_width(ui);
+                                let dirty = self.dirty();
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("项目:").size(14.0).color(C_MUTED));
+                                    icon(ui, Icon::Layers, C_BLUE);
+                                    let w = (ui.available_width()
+                                        - if dirty { 78.0 } else { 12.0 })
+                                        .max(120.0);
+                                    let keys = self.store.keys().to_vec();
+                                    let current = self.current_key();
+                                    egui::ComboBox::from_id_salt("project")
+                                        .selected_text(RichText::new(current).size(15.0).color(C_TEXT))
+                                        .width(w)
+                                        .show_ui(ui, |ui| {
+                                            for (i, k) in keys.iter().enumerate() {
+                                                ui.selectable_value(&mut self.selected, i, k.as_str());
+                                            }
+                                        });
+                                    if dirty {
+                                        ui.label(RichText::new("● 未保存").size(11.5).color(C_YELLOW));
+                                    }
+                                });
+                            },
+                        )
+                        .response
+                        .rect;
+                    section_divider(ui);
+
+                    // 下拉框可能在本帧切换项目，flags 必须在它之后取，
+                    // 否则会把旧项目的勾选写回新项目。
+                    let enabled = !running && self.native.is_none();
+                    let mut flags = self.working[self.selected];
+
+                    // 合并卡片内容变高，缩窗口时用滚动兜底
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let key = self.current_key();
+                            self.path_rect = path_info(ui, &self.store, &key);
+                            section_divider(ui);
+                            self.copy_rect = copy_card(ui, enabled, &mut flags);
+                            section_divider(ui);
+                            other_card(ui, enabled, &mut flags);
+                            section_divider(ui);
+                            self.build_rect = build_card(ui, enabled, &mut flags);
+                            section_divider(ui);
+
+                            ui.add_space(8.0);
+                            // 两排按钮都从同一个左边界起排、行距统一
+                            ui.horizontal(|ui| {
+                                self.primary_buttons(ui, ctx, enabled, has_runner);
                             });
-                        if dirty {
-                            ui.label(RichText::new("● 未保存").size(11.5).color(C_YELLOW));
-                        }
-                    });
+                            ui.add_space(BTN_ROW_GAP);
+                            ui.horizontal(|ui| {
+                                self.secondary_buttons(ui, ctx);
+                            });
+                        });
+                    self.working[self.selected] = flags;
                 });
-                self.project_rect = project_card.response.rect;
-                ui.add_space(10.0);
-
-                // 下拉框可能在本帧切换项目，flags 必须在它之后取，
-                // 否则会把旧项目的勾选写回新项目。
-                let enabled = !running && self.native.is_none();
-                let mut flags = self.working[self.selected];
-
-                // 卡片堆叠后内容变高，缩窗口时用滚动兜底
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let key = self.current_key();
-                        self.path_rect = path_info(ui, &self.store, &key);
-                        ui.add_space(10.0);
-                        self.copy_rect = copy_card(ui, enabled, &mut flags);
-                        ui.add_space(10.0);
-                        other_card(ui, enabled, &mut flags);
-                        ui.add_space(10.0);
-                        self.build_rect = build_card(ui, enabled, &mut flags);
-                        self.working[self.selected] = flags;
-
-                        ui.add_space(14.0);
-                        // 两排按钮都从同一个左边界起排、行距统一
-                        ui.horizontal(|ui| {
-                            self.primary_buttons(ui, ctx, enabled, has_runner);
-                        });
-                        ui.add_space(BTN_ROW_GAP);
-                        ui.horizontal(|ui| {
-                            self.secondary_buttons(ui, ctx);
-                        });
-                    });
             });
         self.ctrl_rect = ctrl.response.rect;
     }
@@ -1442,7 +1446,7 @@ impl Inner {
                             }
                         },
                     );
-                    info_divider(ui);
+                    section_divider(ui);
 
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
@@ -1459,7 +1463,7 @@ impl Inner {
                             };
                             for (i, section) in info.sections.iter().enumerate() {
                                 if i > 0 {
-                                    info_divider(ui);
+                                    section_divider(ui);
                                 }
                                 render_info_section(ui, section, i);
                             }
@@ -1592,8 +1596,10 @@ fn path_info(ui: &mut egui::Ui, store: &ConfigStore, key: &str) -> egui::Rect {
         ("库名", store.field_of(key, "lib")),
     ];
 
-    card_frame()
-        .show(ui, |ui| {
+    ui.allocate_new_ui(
+        egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            expand_full_width(ui);
             card_title(ui, Icon::Folder, "路径信息");
             for (label, value) in rows {
                 ui.horizontal(|ui| {
@@ -1621,13 +1627,14 @@ fn path_info(ui: &mut egui::Ui, store: &ConfigStore, key: &str) -> egui::Rect {
                     }
                 });
             }
-        })
-        .response
-        .rect
+        },
+    )
+    .response
+    .rect
 }
 
 /// 合并卡片内章节之间的一条浅灰色细线（1px，无底色、无阴影）。
-fn info_divider(ui: &mut egui::Ui) {
+fn section_divider(ui: &mut egui::Ui) {
     let w = ui.available_width();
     ui.add_space(5.0);
     let (r, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
@@ -1909,31 +1916,40 @@ fn log_lines(ui: &mut egui::Ui, log: &[Line]) {
         });
 }
 
-/// 卡片一：复制进包；返回卡片矩形供布局自检
+/// 分区一：复制进包（位于合并卡片内）；返回分区矩形供布局自检
 fn copy_card(ui: &mut egui::Ui, enabled: bool, flags: &mut Flags) -> egui::Rect {
-    card_frame()
-        .show(ui, |ui| {
+    ui.allocate_new_ui(
+        egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            expand_full_width(ui);
             card_title(ui, Icon::Cube, "复制进包");
             for i in COPY_IDX {
                 flag_row(ui, enabled, flags, i);
             }
-        })
-        .response
-        .rect
+        },
+    )
+    .response
+    .rect
 }
 
-/// 卡片二：其他选项（设计稿里是独立卡片）
+/// 分区二：其他选项（位于合并卡片内）
 fn other_card(ui: &mut egui::Ui, enabled: bool, flags: &mut Flags) {
-    card_frame().show(ui, |ui| {
-        card_title(ui, Icon::Gear, "其他选项");
-        flag_row(ui, enabled, flags, 3);
-    });
+    ui.allocate_new_ui(
+        egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            expand_full_width(ui);
+            card_title(ui, Icon::Gear, "其他选项");
+            flag_row(ui, enabled, flags, 3);
+        },
+    );
 }
 
-/// 卡片三：编译目标，两列排布；返回卡片矩形供布局自检
+/// 分区三：编译目标，两列排布（位于合并卡片内）；返回分区矩形供布局自检
 fn build_card(ui: &mut egui::Ui, enabled: bool, flags: &mut Flags) -> egui::Rect {
-    card_frame()
-        .show(ui, |ui| {
+    ui.allocate_new_ui(
+        egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            expand_full_width(ui);
             card_title(ui, Icon::Target, "编译目标");
             ui.columns(2, |cols| {
                 for &i in &BUILD_LEFT {
@@ -1943,9 +1959,10 @@ fn build_card(ui: &mut egui::Ui, enabled: bool, flags: &mut Flags) -> egui::Rect
                     flag_row(&mut cols[1], enabled, flags, i);
                 }
             });
-        })
-        .response
-        .rect
+        },
+    )
+    .response
+    .rect
 }
 
 /// 装一个含汉字的字体，否则界面全是豆腐块
