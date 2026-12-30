@@ -63,9 +63,8 @@ const C_GREEN: Color32 = Color32::from_rgb(0x15, 0x80, 0x3d);
 const C_YELLOW: Color32 = Color32::from_rgb(0xb4, 0x53, 0x09);
 const C_RED: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
 const C_TRACK_OFF: Color32 = Color32::from_rgb(0xcb, 0xd5, 0xe1);
-/// 「本机信息」合并卡片内章节之间的浅灰色分隔条
-const C_DIVIDER: Color32 = Color32::from_rgb(0xd8, 0xe0, 0xea);
-const C_DIVIDER_BG: Color32 = Color32::from_rgb(0xf0, 0xf3, 0xf8);
+/// 「本机信息」合并卡片内章节之间的浅灰色细分隔线（无底色、无阴影）
+const C_DIVIDER: Color32 = Color32::from_rgb(0xe6, 0xeb, 0xf2);
 
 /// 让卡片内容至少占满当前可用宽度：egui 的 Frame 会按内容 min_rect 收缩，
 /// 只放短文本时卡片会缩成一小条，插入一个零高度的全宽占位即可撑开。
@@ -1626,15 +1625,16 @@ fn centered_x(r: egui::Rect, content_w: f32) -> f32 {
     }
 }
 
-/// 合并卡片内章节之间的浅灰色分隔条（浅灰底带 + 细分隔线）。
+/// 合并卡片内章节之间的一条浅灰色细线（1px，无底色、无阴影）。
 fn info_divider(ui: &mut egui::Ui) {
     let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(egui::vec2(w, 10.0), egui::Sense::hover());
-    ui.painter().rect_filled(r, 0.0, C_DIVIDER_BG);
+    ui.add_space(5.0);
+    let (r, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
     ui.painter().line_segment(
         [egui::pos2(r.left(), r.center().y), egui::pos2(r.right(), r.center().y)],
         egui::Stroke::new(1.0, C_DIVIDER),
     );
+    ui.add_space(5.0);
 }
 
 /// 把一组富文本整体水平居中绘制在一整行里（窄窗口自动退化为左对齐避免裁切）。
@@ -1767,7 +1767,7 @@ fn render_info_section(ui: &mut egui::Ui, section: &InfoSection, idx: usize) {
     }
 }
 
-/// 本机信息表格：固定列宽 + 单元格居中 + 隔行底色 + 超长截断（hover 看全文）。
+/// 本机信息表格：固定列宽 + 单元格左对齐 + 隔行底色 + 超长截断（hover 看全文）。
 fn info_table(
     ui: &mut egui::Ui,
     inner_w: f32,
@@ -1806,10 +1806,7 @@ fn info_table(
                     egui::FontSelection::Default,
                 );
                 ui.painter().galley(
-                    egui::pos2(
-                        centered_x(r, galley.size().x),
-                        r.center().y - galley.size().y / 2.0,
-                    ),
+                    egui::pos2(r.left() + 2.0, r.center().y - galley.size().y / 2.0),
                     galley,
                     color,
                 );
