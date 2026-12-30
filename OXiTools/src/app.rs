@@ -1387,40 +1387,61 @@ impl Inner {
                 // 所有本机信息合并为一张卡片，章节之间以浅灰细线区分
                 card_frame().show(ui, |ui| {
                     expand_full_width(ui);
-                    ui.horizontal(|ui| {
-                        icon(ui, Icon::Doc, C_BLUE);
-                        ui.label(RichText::new("本机配置信息（Windows）").size(16.0).strong().color(C_TEXT));
-                        ui.add_space(12.0);
-                        ui.separator();
-                        ui.add_space(12.0);
-                        if icon_button(ui, Icon::Copy, "复制信息", true, info.is_some(), 108.0)
-                            .on_hover_text("把全部信息以 Markdown 格式复制到剪贴板")
-                            .clicked()
-                        {
-                            if let Some(ref info) = info {
-                                ui.ctx().copy_text(info.to_markdown());
-                                self.copied_until =
-                                    Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
-                            }
-                        }
-                        if icon_button(ui, Icon::Reload, "刷新", false, !collecting, 76.0)
-                            .on_hover_text("重新采集本机软硬件信息")
-                            .clicked()
-                        {
-                            self.start_sysinfo_collect();
-                        }
-                        if copied {
-                            ui.label(RichText::new("已复制到剪贴板").size(12.5).color(C_GREEN));
-                        } else if collecting {
-                            ui.label(RichText::new("采集中…").size(12.5).color(C_YELLOW));
-                        } else if let Some(ref info) = info {
+                    // 固定标题栏行高，并按行高垂直居中排布图标、标题、按钮与状态文字
+                    let header_h = 36.0;
+                    let header_rect = ui
+                        .allocate_exact_size(
+                            egui::vec2(ui.available_width(), header_h),
+                            egui::Sense::hover(),
+                        )
+                        .0;
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(header_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.set_min_height(header_h);
+                            icon(ui, Icon::Doc, C_BLUE);
                             ui.label(
-                                RichText::new(format!("采集时间：{}", info.collected_at))
-                                    .size(12.5)
-                                    .color(C_MUTED),
+                                RichText::new("本机配置信息（Windows）")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(C_TEXT),
                             );
-                        }
-                    });
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+                            if icon_button(ui, Icon::Copy, "复制信息", true, info.is_some(), 108.0)
+                                .on_hover_text("把全部信息以 Markdown 格式复制到剪贴板")
+                                .clicked()
+                            {
+                                if let Some(ref info) = info {
+                                    ui.ctx().copy_text(info.to_markdown());
+                                    self.copied_until = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(3),
+                                    );
+                                }
+                            }
+                            if icon_button(ui, Icon::Reload, "刷新", false, !collecting, 76.0)
+                                .on_hover_text("重新采集本机软硬件信息")
+                                .clicked()
+                            {
+                                self.start_sysinfo_collect();
+                            }
+                            if copied {
+                                ui.label(RichText::new("已复制到剪贴板").size(12.5).color(C_GREEN));
+                            } else if collecting {
+                                ui.label(RichText::new("采集中…").size(12.5).color(C_YELLOW));
+                            } else if let Some(ref info) = info {
+                                ui.label(
+                                    RichText::new(format!("采集时间：{}", info.collected_at))
+                                        .size(12.5)
+                                        .color(C_MUTED),
+                                );
+                            }
+                        },
+                    );
                     info_divider(ui);
 
                     egui::ScrollArea::vertical()
