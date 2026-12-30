@@ -1296,77 +1296,82 @@ impl Inner {
             self.log.clear();
         }
 
-        // ---------------- 右侧：单个合并卡片（项目下拉 + 路径信息 + 三分区 + 动作按钮） ----------------
+        // ---------------- 右侧：无卡片外框，分区之间仅以浅灰细线分隔 ----------------
         let ctrl = egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(C_BG))
+            .frame(
+                egui::Frame::default().fill(C_BG).inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 12,
+                    bottom: 12,
+                }),
+            )
             .show(ctx, |ui| {
-                card_frame().show(ui, |ui| {
-                    expand_full_width(ui);
-                    // 项目下拉固定在滚动区之外；「● 未保存」同行右侧
-                    self.project_rect = ui
-                        .allocate_new_ui(
-                            egui::UiBuilder::new()
-                                .layout(egui::Layout::top_down(egui::Align::Min)),
-                            |ui| {
-                                expand_full_width(ui);
-                                let dirty = self.dirty();
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("项目:").size(14.0).color(C_MUTED));
-                                    icon(ui, Icon::Layers, C_BLUE);
-                                    let w = (ui.available_width()
-                                        - if dirty { 78.0 } else { 12.0 })
-                                        .max(120.0);
-                                    let keys = self.store.keys().to_vec();
-                                    let current = self.current_key();
-                                    egui::ComboBox::from_id_salt("project")
-                                        .selected_text(RichText::new(current).size(15.0).color(C_TEXT))
-                                        .width(w)
-                                        .show_ui(ui, |ui| {
-                                            for (i, k) in keys.iter().enumerate() {
-                                                ui.selectable_value(&mut self.selected, i, k.as_str());
-                                            }
-                                        });
-                                    if dirty {
-                                        ui.label(RichText::new("● 未保存").size(11.5).color(C_YELLOW));
-                                    }
-                                });
-                            },
-                        )
-                        .response
-                        .rect;
-                    section_divider(ui);
-
-                    // 下拉框可能在本帧切换项目，flags 必须在它之后取，
-                    // 否则会把旧项目的勾选写回新项目。
-                    let enabled = !running && self.native.is_none();
-                    let mut flags = self.working[self.selected];
-
-                    // 合并卡片内容变高，缩窗口时用滚动兜底
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let key = self.current_key();
-                            self.path_rect = path_info(ui, &self.store, &key);
-                            section_divider(ui);
-                            self.copy_rect = copy_card(ui, enabled, &mut flags);
-                            section_divider(ui);
-                            other_card(ui, enabled, &mut flags);
-                            section_divider(ui);
-                            self.build_rect = build_card(ui, enabled, &mut flags);
-                            section_divider(ui);
-
-                            ui.add_space(8.0);
-                            // 两排按钮都从同一个左边界起排、行距统一
+                expand_full_width(ui);
+                // 项目下拉固定在滚动区之外；「● 未保存」同行右侧
+                self.project_rect = ui
+                    .allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                        |ui| {
+                            expand_full_width(ui);
+                            let dirty = self.dirty();
                             ui.horizontal(|ui| {
-                                self.primary_buttons(ui, ctx, enabled, has_runner);
+                                ui.label(RichText::new("项目:").size(14.0).color(C_MUTED));
+                                icon(ui, Icon::Layers, C_BLUE);
+                                let w = (ui.available_width()
+                                    - if dirty { 78.0 } else { 12.0 })
+                                    .max(120.0);
+                                let keys = self.store.keys().to_vec();
+                                let current = self.current_key();
+                                egui::ComboBox::from_id_salt("project")
+                                    .selected_text(RichText::new(current).size(15.0).color(C_TEXT))
+                                    .width(w)
+                                    .show_ui(ui, |ui| {
+                                        for (i, k) in keys.iter().enumerate() {
+                                            ui.selectable_value(&mut self.selected, i, k.as_str());
+                                        }
+                                    });
+                                if dirty {
+                                    ui.label(RichText::new("● 未保存").size(11.5).color(C_YELLOW));
+                                }
                             });
-                            ui.add_space(BTN_ROW_GAP);
-                            ui.horizontal(|ui| {
-                                self.secondary_buttons(ui, ctx);
-                            });
+                        },
+                    )
+                    .response
+                    .rect;
+                section_divider(ui);
+
+                // 下拉框可能在本帧切换项目，flags 必须在它之后取，
+                // 否则会把旧项目的勾选写回新项目。
+                let enabled = !running && self.native.is_none();
+                let mut flags = self.working[self.selected];
+
+                // 内容变高，缩窗口时用滚动兜底
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let key = self.current_key();
+                        self.path_rect = path_info(ui, &self.store, &key);
+                        section_divider(ui);
+                        self.copy_rect = copy_card(ui, enabled, &mut flags);
+                        section_divider(ui);
+                        other_card(ui, enabled, &mut flags);
+                        section_divider(ui);
+                        self.build_rect = build_card(ui, enabled, &mut flags);
+                        section_divider(ui);
+
+                        ui.add_space(8.0);
+                        // 两排按钮都从同一个左边界起排、行距统一
+                        ui.horizontal(|ui| {
+                            self.primary_buttons(ui, ctx, enabled, has_runner);
                         });
-                    self.working[self.selected] = flags;
-                });
+                        ui.add_space(BTN_ROW_GAP);
+                        ui.horizontal(|ui| {
+                            self.secondary_buttons(ui, ctx);
+                        });
+                    });
+                self.working[self.selected] = flags;
             });
         self.ctrl_rect = ctrl.response.rect;
     }
