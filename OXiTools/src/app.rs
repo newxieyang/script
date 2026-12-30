@@ -1384,10 +1384,10 @@ impl Inner {
                 }),
             )
             .show(ctx, |ui| {
-                // 所有本机信息合并为一张卡片，章节之间以浅灰分隔条区分
+                // 所有本机信息合并为一张卡片，章节之间以浅灰细线区分
                 card_frame().show(ui, |ui| {
                     expand_full_width(ui);
-                    centered_row(ui, 600.0, 34.0, |ui| {
+                    ui.horizontal(|ui| {
                         icon(ui, Icon::Doc, C_BLUE);
                         ui.label(RichText::new("本机配置信息（Windows）").size(16.0).strong().color(C_TEXT));
                         ui.add_space(12.0);
@@ -1429,20 +1429,9 @@ impl Inner {
                             let Some(info) = info else {
                                 ui.add_space(20.0);
                                 if let Some(err) = error {
-                                    centered_rich_texts(
-                                        ui,
-                                        vec![(RichText::new(err).size(14.0), C_RED)],
-                                        20.0,
-                                    );
+                                    ui.colored_label(C_RED, err);
                                 } else {
-                                    centered_rich_texts(
-                                        ui,
-                                        vec![(
-                                            RichText::new("正在采集本机信息…").size(14.0),
-                                            C_MUTED,
-                                        )],
-                                        20.0,
-                                    );
+                                    ui.label(RichText::new("正在采集本机信息…").size(14.0).color(C_MUTED));
                                 }
                                 ui.add_space(20.0);
                                 return;
@@ -1616,15 +1605,6 @@ fn path_info(ui: &mut egui::Ui, store: &ConfigStore, key: &str) -> egui::Rect {
         .rect
 }
 
-/// 计算在 `r` 内水平居中放置宽度 `content_w` 的内容时的起始 x；过宽退化为左对齐。
-fn centered_x(r: egui::Rect, content_w: f32) -> f32 {
-    if content_w + 4.0 > r.width() {
-        r.left() + 2.0
-    } else {
-        r.center().x - content_w / 2.0
-    }
-}
-
 /// 合并卡片内章节之间的一条浅灰色细线（1px，无底色、无阴影）。
 fn info_divider(ui: &mut egui::Ui) {
     let w = ui.available_width();
@@ -1637,87 +1617,13 @@ fn info_divider(ui: &mut egui::Ui) {
     ui.add_space(5.0);
 }
 
-/// 把一组富文本整体水平居中绘制在一整行里（窄窗口自动退化为左对齐避免裁切）。
-fn centered_rich_texts(
-    ui: &mut egui::Ui,
-    parts: Vec<(RichText, Color32)>,
-    height: f32,
-) -> egui::Response {
-    let w = ui.available_width();
-    let wrap_w = (w - 8.0).max(24.0);
-    let galleys: Vec<(std::sync::Arc<egui::Galley>, Color32)> = parts
-        .into_iter()
-        .map(|(rt, color)| {
-            let galley = egui::WidgetText::from(rt).into_galley(
-                ui,
-                Some(egui::TextWrapMode::Truncate),
-                wrap_w,
-                egui::FontSelection::Default,
-            );
-            (galley, color)
-        })
-        .collect();
-    let total: f32 = galleys.iter().map(|(g, _)| g.size().x).sum();
-    let row_h = galleys
-        .iter()
-        .map(|(g, _)| g.size().y)
-        .fold(height, f32::max);
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
-    let mut x = centered_x(r, total + 4.0) + 2.0;
-    for (galley, color) in galleys {
-        let w = galley.size().x;
-        ui.painter()
-            .galley(egui::pos2(x, r.center().y - galley.size().y / 2.0), galley, color);
-        x += w;
-    }
-    resp
-}
-
-/// 在一整行可用宽度内水平居中放置一组控件（标题栏、按钮组等）。
-fn centered_row<R>(
-    ui: &mut egui::Ui,
-    width: f32,
-    height: f32,
-    add_contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> R {
-    let avail = ui.available_width();
-    let w = width.min(avail);
-    let full = ui
-        .allocate_exact_size(egui::vec2(avail, height), egui::Sense::hover())
-        .0;
-    let inner = egui::Rect::from_min_max(
-        egui::pos2(full.center().x - w / 2.0, full.top()),
-        egui::pos2(full.center().x + w / 2.0, full.top() + height),
-    );
-    ui.allocate_new_ui(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        |child| {
-            child.set_min_height(height);
-            add_contents(child)
-        },
-    )
-    .inner
-}
-
-/// 把一节本机信息渲染进合并卡片：居中标题 + 表格 / 说明 / 要点。
+/// 把一节本机信息渲染进合并卡片：左对齐标题 + 表格 / 说明 / 要点。
 fn render_info_section(ui: &mut egui::Ui, section: &InfoSection, idx: usize) {
     expand_full_width(ui);
     let inner_w = ui.available_width();
-    let title_rt = RichText::new(&section.title).size(15.0).strong().color(C_TEXT);
-    let title_w = egui::WidgetText::from(title_rt.clone())
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::FontSelection::Default,
-        )
-        .size()
-        .x;
-    centered_row(ui, title_w + 24.0, 24.0, |ui| {
+    ui.horizontal(|ui| {
         icon(ui, Icon::Layers, C_BLUE);
-        ui.label(title_rt);
+        ui.label(RichText::new(&section.title).size(15.0).strong().color(C_TEXT));
     });
     ui.add_space(6.0);
     for (bi, block) in section.blocks.iter().enumerate() {
@@ -1725,40 +1631,24 @@ fn render_info_section(ui: &mut egui::Ui, section: &InfoSection, idx: usize) {
         match block {
             InfoBlock::Heading(t) => {
                 ui.add_space(4.0);
-                centered_rich_texts(
-                    ui,
-                    vec![(RichText::new(t).size(13.5).strong(), C_BLUE_DARK)],
-                    20.0,
-                );
+                ui.label(RichText::new(t).size(13.5).strong().color(C_BLUE_DARK));
                 ui.add_space(2.0);
             }
             InfoBlock::Bold(t) => {
                 ui.add_space(2.0);
-                centered_rich_texts(
-                    ui,
-                    vec![(RichText::new(t).size(13.0).strong(), C_TEXT)],
-                    20.0,
-                );
+                ui.label(RichText::new(t).size(13.0).strong().color(C_TEXT));
                 ui.add_space(2.0);
             }
             InfoBlock::Note(t) => {
                 let plain = t.trim_matches('_');
-                centered_rich_texts(
-                    ui,
-                    vec![(RichText::new(plain).size(12.5).italics(), C_MUTED)],
-                    18.0,
-                );
+                ui.label(RichText::new(plain).size(12.5).italics().color(C_MUTED));
             }
             InfoBlock::Bullet { label, value } => {
-                let resp = centered_rich_texts(
-                    ui,
-                    vec![
-                        (RichText::new(format!("{label}：")).size(12.5).strong(), C_TEXT),
-                        (RichText::new(value).size(12.5), C_TEXT),
-                    ],
-                    20.0,
-                );
-                resp.on_hover_text(value);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{label}：")).size(12.5).strong().color(C_TEXT));
+                    let resp = ui.label(RichText::new(value).size(12.5).color(C_TEXT));
+                    resp.on_hover_text(value);
+                });
             }
             InfoBlock::Table { header, rows } => {
                 info_table(ui, inner_w, header, rows, id);
@@ -2355,13 +2245,5 @@ set(FAP_VERSION "${FAP_VERSION_MAJOR}.${FAP_VERSION_MINOR}.${FAP_VERSION_PATCH}.
         assert!(md.contains("## 1. 系统概况"));
         assert!(md.contains("| 主机名 | TEST-PC |"));
         assert!(md.contains("- **公网出口 IP**：1.2.3.4"));
-    }
-
-    /// 本机信息卡片内的文本与单元格按内容宽度居中，过宽时退化为左对齐不裁切
-    #[test]
-    fn sysinfo_content_centered() {
-        let r = egui::Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(200.0, 20.0));
-        assert_eq!(centered_x(r, 40.0), 90.0);
-        assert_eq!(centered_x(r, 260.0), 12.0);
     }
 }
